@@ -1,0 +1,2641 @@
+import crypto from 'node:crypto';
+import type { LlmRunner } from '../agent.js';
+import type { OrthogonalisConfig } from '../config.js';
+import type { EffortLevel } from '../effort.js';
+import { type LlmMessage, ProviderStreamError } from '../llm.js';
+import { FileStateCache } from '../tools/fileState.js';
+import { classifyVerifierTier } from './autoclassify.js';
+import { evaluateCircuitBreaker, hashErrorSignature } from './circuitBreaker.js';
+import { type ResolvedModelBinding, validateModeModelConfig } from './configGate.js';
+import {
+  type ActiveEdgeHighlight,
+  OrchestratorEventBus,
+  type TreeNodeRole,
+} from './events.js';
+import {
+  buildCoderPhaseUserMessage,
+  buildCoderRetryUserMessage,
+  buildOrchestratorEscalationUserMessage,
+  buildOrchestratorPlanningUserMessage,
+  buildPlanReviewerUserMessage,
+  buildVerifierUserMessage,
+  CODER_SYSTEM_PROMPT,
+  EXPLORER_SYSTEM_PROMPT,
+  ORCHESTRATOR_SYSTEM_PROMPT,
+  PLAN_REVIEWER_SYSTEM_PROMPT,
+  PLANNER_SYSTEM_PROMPT,
+  RESEARCHER_SYSTEM_PROMPT,
+  VERIFIER_SYSTEM_PROMPT,
+} from './prompts.js';
+import {
+  type AgentRoleName,
+  createCoderRegistry,
+  createExplorerRegistry,
+  createOrchestratorRegistry,
+  createPlanReviewerRegistry,
+  createResearcherRegistry,
+  createVerifierRegistry,
+  extractJsonFromText,
+  RoleExecutionError,
+  type RoleSessionUsage,
+  runDeterministicChecks,
+  runRoleSession,
+  runStructuredJsonRole,
+} from './roleRunner.js';
+import {
+  type AgentRunState,
+  type CoderPassOverPayload,
+  type DeviationRecord,
+  type EscalateBlockerPayload,
+  type ExplorerOutput,
+  type FsmState,
+  type OrchestratorPlanPayload,
+  type PhaseAttemptRecord,
+  type PhaseState,
+  type PlanReviewerOutput,
+  type ResearcherOutput,
+  type RunMode,
+  type VerifierDefect,
+  type VerifierOutput,
+  validateExplorerOutput,
+  validateOrchestratorPlanPayload,
+  validatePlanReviewerOutput,
+  validateResearcherOutput,
+  validateVerifierOutput,
+} from './schema.js';
+import {
+  appendDecisionLog,
+  clearCoderSessionMessages,
+  createRunDirectory,
+  ensureAgentDirIgnored,
+  generateWorkspaceTreeDigest,
+  getRunDir,
+  loadCoderSessionMessages,
+  loadContinuationCheckpoint,
+  loadRunState,
+  NON_TERMINAL_FSM_STATES,
+  readArtifactText,
+  readDecisionsMarkdown,
+  readPlanMarkdown,
+  saveCoderSessionMessages,
+  saveContinuationCheckpoint,
+  saveRunState,
+  writeJsonArtifact,
+  writePlanMarkdown,
+} from './stateStore.js';
+import {
+  captureCheckpoint,
+  checkLockedContractViolations,
+  computePhaseDiff,
+  inspectWorkspaceVcs,
+  normalizeRepoPath,
+} from './workspaceGuard.js';
+
+export type PlanApprovalDecision =
+  | { action: 'approve' }
+  | { action: 'revise'; feedback: string }
+  | { action: 'cancel' };
+
+export interface PlanApprovalRequest {
+  runId: string;
+  mode: RunMode;
+  plan: OrchestratorPlanPayload;
+  planMarkdown: string;
+  reviewerExhausted: boolean;
+  reviewerDefects: string[];
+}
+
+export interface RunAgentEngineParams {
+  mode: RunMode;
+  userGoal: string;
+  conversationContext?: string;
+  config: OrthogonalisConfig;
+  workspaceCwd: string;
+  effort?: EffortLevel;
+  autoApprove?: boolean;
+  runId?: string;
+  signal?: AbortSignal;
+  eventBus?: OrchestratorEventBus;
+  llmRunner?: LlmRunner;
+  forceSnapshotFallback?: boolean;
+  initGitIfMissing?: boolean;
+  maxTotalSteps?: number;
+  maxReplanCycles?: number;
+  maxTokenBudget?: number | null;
+  sessionId?: string;
+  onBeforeFileMutate?: (absPath: string) => Promise<void>;
+  onApprovePlan?: (req: PlanApprovalRequest) => Promise<PlanApprovalDecision>;
+  onStatusLog?: (message: string) => void;
+}
+
+export interface ResumeAgentRunParams {
+  runId: string;
+  config: OrthogonalisConfig;
+  workspaceCwd: string;
+  effort?: EffortLevel;
+  signal?: AbortSignal;
+  eventBus?: OrchestratorEventBus;
+  llmRunner?: LlmRunner;
+  sessionId?: string;
+  onBeforeFileMutate?: (absPath: string) => Promise<void>;
+  onApprovePlan?: (req: PlanApprovalRequest) => Promise<PlanApprovalDecision>;
+  onStatusLog?: (message: string) => void;
+}
+
+export class AgentInterruptedError extends Error {
+  readonly runId: string;
+  readonly mode: RunMode;
+  readonly role: TreeNodeRole;
+  readonly fsmState: FsmState;
+  readonly phaseId: string | null;
+  readonly causeMessage: string;
+
+  constructor(params: {
+    runId: string;
+    mode: RunMode;
+    role: TreeNodeRole;
+    fsmState: FsmState;
+    phaseId: string | null;
+    causeMessage: string;
+  }) {
+    super(`Agent (${params.role}) got interrupted: ${params.causeMessage}`);
+    this.name = 'AgentInterruptedError';
+    this.runId = params.runId;
+    this.mode = params.mode;
+    this.role = params.role;
+    this.fsmState = params.fsmState;
+    this.phaseId = params.phaseId;
+    this.causeMessage = params.causeMessage;
+  }
+}
+
+export function mapAgentRoleToTreeRole(role: AgentRoleName, mode: RunMode): TreeNodeRole {
+  if (role === 'explorer' || role === 'researcher' || role === 'plan_reviewer') {
+    return role;
+  }
+  if (role === 'verifier') return 'verifier';
+  if (role === 'coder' || role === 'executor') {
+    return mode === 'orchestrator' ? 'coder' : 'executor';
+  }
+  return mode === 'orchestrator' ? 'orchestrator' : 'planner';
+}
+
+export class ModeConfigGateError extends Error {
+  readonly mode: RunMode;
+  readonly missingRequired: string[];
+  readonly invalidBindings: Array<{ role: string; alias: string; reason: string }>;
+
+  constructor(
+    mode: RunMode,
+    notice: string,
+    missingRequired: string[],
+    invalidBindings: Array<{ role: string; alias: string; reason: string }>,
+  ) {
+    super(notice);
+    this.name = 'ModeConfigGateError';
+    this.mode = mode;
+    this.missingRequired = missingRequired;
+    this.invalidBindings = invalidBindings;
+  }
+}
+
+function generateRunId(mode: RunMode): string {
+  const rand = crypto.randomBytes(3).toString('hex');
+  return `${mode}_${Date.now()}_${rand}`;
+}
+
+export function isTransientUpstreamError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /upstream_error|overloaded_error|rate[_\s-]*limit|too many requests|server_error|internal_error|service_unavailable|temporarily unavailable|try again|timed?\s*out|econnreset|etimedout|econnrefused|fetch failed|socket|terminated|premature close|other side closed|bad gateway|gateway timeout|\b(429|500|502|503|504|529)\b/i.test(
+    msg,
+  );
+}
+
+function addTelemetry(
+  state: AgentRunState,
+  role: string,
+  usage: RoleSessionUsage,
+): AgentRunState {
+  const prev = state.telemetry.by_role[role] ?? {
+    calls: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_input_tokens: 0,
+    latency_ms: 0,
+  };
+  return {
+    ...state,
+    telemetry: {
+      by_role: {
+        ...state.telemetry.by_role,
+        [role]: {
+          calls: prev.calls + usage.calls,
+          input_tokens: prev.input_tokens + usage.inputTokens,
+          output_tokens: prev.output_tokens + usage.outputTokens,
+          cached_input_tokens: prev.cached_input_tokens + usage.cachedInputTokens,
+          latency_ms: prev.latency_ms + usage.latencyMs,
+        },
+      },
+      total_cost_usd: state.telemetry.total_cost_usd + usage.costUsd,
+    },
+  };
+}
+
+function totalTokensFromTelemetry(state: AgentRunState): number {
+  let total = 0;
+  for (const r of Object.values(state.telemetry.by_role)) {
+    total += r.input_tokens + r.output_tokens + r.cached_input_tokens;
+  }
+  return total;
+}
+
+function buildPhasesFromPlan(
+  plan: OrchestratorPlanPayload,
+  mode: RunMode,
+  existingPhases?: PhaseState[],
+): PhaseState[] {
+  const existingMap = new Map((existingPhases ?? []).map((p) => [p.phase_id, p]));
+  const maxRetries = mode === 'plan' ? 2 : 3;
+
+  return plan.phases.map((spec, idx) => {
+    const prev = existingMap.get(spec.phase_id);
+    if (prev && prev.status === 'verified') {
+      return { ...prev, index: idx };
+    }
+    return {
+      phase_id: spec.phase_id,
+      index: idx,
+      title: spec.title,
+      is_phase_zero: spec.is_phase_zero,
+      status: 'pending',
+      depends_on: [...spec.depends_on],
+      owned_paths: spec.owned_paths.map(normalizeRepoPath),
+      spec_summary: spec.spec_summary,
+      acceptance_criteria: [...spec.acceptance_criteria],
+      deterministic_checks: [...spec.deterministic_checks],
+      git_base_ref: prev?.git_base_ref ?? null,
+      git_verified_ref: null,
+      coder_session_id: null,
+      local_retry_count: 0,
+      max_local_retries: maxRetries,
+      attempt_history: prev?.attempt_history ?? [],
+    };
+  });
+}
+
+function selectNextRunnablePhase(phases: PhaseState[]): PhaseState | null {
+  const verifiedSet = new Set(
+    phases
+      .filter((p) => p.status === 'verified' || p.status === 'skipped')
+      .map((p) => p.phase_id),
+  );
+  for (const ph of phases) {
+    if (ph.status === 'verified' || ph.status === 'skipped' || ph.status === 'blocked') {
+      continue;
+    }
+    if (ph.depends_on.every((dep) => verifiedSet.has(dep))) {
+      return ph;
+    }
+  }
+  return null;
+}
+
+function toPlanPayloadFromState(state: AgentRunState): OrchestratorPlanPayload {
+  return {
+    sizing_tier: state.sizing_tier === 'unclassified' ? 'small' : state.sizing_tier,
+    execution_strategy: state.execution_strategy,
+    rationale: 'Loaded from persisted PLAN.md / state.json.',
+    locked_contract_paths: [...state.workspace.locked_contract_paths],
+    phases: state.phases.map((p) => ({
+      phase_id: p.phase_id,
+      title: p.title,
+      is_phase_zero: p.is_phase_zero,
+      depends_on: [...p.depends_on],
+      owned_paths: [...p.owned_paths],
+      spec_summary: p.spec_summary,
+      acceptance_criteria: [...p.acceptance_criteria],
+      deterministic_checks: [...p.deterministic_checks],
+    })),
+    integration_checks: [...state.integration_verification.commands],
+    open_assumptions: [],
+  };
+}
+
+export async function runAgentEngine(
+  params: RunAgentEngineParams,
+): Promise<AgentRunState> {
+  const validation = validateModeModelConfig(params.config, params.mode);
+  if (!validation.ok) {
+    throw new ModeConfigGateError(
+      validation.mode,
+      validation.notice,
+      validation.missingRequired,
+      validation.invalidBindings,
+    );
+  }
+
+  const runId = params.runId ?? generateRunId(params.mode);
+  const runDir = createRunDirectory(params.workspaceCwd, runId);
+  ensureAgentDirIgnored(params.workspaceCwd);
+
+  const vcs = await inspectWorkspaceVcs(params.workspaceCwd, runDir, {
+    forceSnapshotFallback: params.forceSnapshotFallback,
+    initGitIfMissing: params.initGitIfMissing,
+    signal: params.signal,
+  });
+  const treeDigest = generateWorkspaceTreeDigest(params.workspaceCwd, runDir);
+  const now = new Date().toISOString();
+
+  const initialState: AgentRunState = {
+    schema_version: '1.0.0',
+    run_id: runId,
+    mode: params.mode,
+    fsm_state: 'INIT',
+    created_at: now,
+    updated_at: now,
+    user_goal: params.userGoal,
+    auto_approve: Boolean(params.autoApprove),
+    sizing_tier: params.mode === 'plan' ? 'small' : 'unclassified',
+    execution_strategy: params.mode === 'plan' ? 'per_plan' : 'per_phase',
+    active_phase_id: null,
+    models: validation.frozenAliases,
+    workspace: {
+      root_path: params.workspaceCwd,
+      vcs_mode: vcs.vcsMode,
+      branch_name: vcs.branchName,
+      run_base_ref: vcs.runBaseRef,
+      preexisting_dirty_files: vcs.preexistingDirtyFiles,
+      locked_contract_paths: [],
+      workspace_tree_digest_path: treeDigest.path,
+    },
+    discovery: {
+      explorer_artifacts: [],
+      researcher_artifacts: [],
+    },
+    plan: {
+      version: 0,
+      plan_md_path: null,
+      review_iterations: 0,
+      max_review_iterations: 2,
+      reviewer_status: params.mode === 'plan' ? 'skipped' : 'pending',
+      last_reviewer_defects: [],
+      user_approved: false,
+    },
+    phases: [],
+    integration_verification: {
+      required: false,
+      status: params.mode === 'plan' ? 'skipped' : 'pending',
+      commands: [],
+      retries: 0,
+      max_retries: 2,
+      last_report_path: null,
+    },
+    circuit_breaker: {
+      max_total_steps: params.maxTotalSteps ?? 120,
+      current_steps: 0,
+      max_replan_cycles: params.maxReplanCycles ?? 3,
+      current_replan_cycles: 0,
+      max_token_budget: params.maxTokenBudget ?? null,
+      tripped: false,
+      trip_reason: null,
+    },
+    telemetry: {
+      by_role: {},
+      total_cost_usd: 0,
+    },
+    deviations: [],
+  };
+
+  saveRunState(runDir, initialState);
+  saveContinuationCheckpoint(runDir, {
+    updatedAt: now,
+    activeRole: params.mode === 'orchestrator' ? 'orchestrator' : 'planner',
+    phaseId: null,
+    lastAction: 'Run initialized',
+    recentActions: [],
+    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+  });
+
+  return executeEngineLoop({
+    state: initialState,
+    runDir,
+    resolvedModels: validation.resolved,
+    config: params.config,
+    effort: params.effort ?? params.config.effort ?? 'auto',
+    signal: params.signal ?? new AbortController().signal,
+    eventBus: params.eventBus ?? new OrchestratorEventBus(),
+    llmRunner: params.llmRunner,
+    sessionId: params.sessionId,
+    conversationContext: params.conversationContext,
+    onBeforeFileMutate: params.onBeforeFileMutate,
+    onApprovePlan: params.onApprovePlan,
+    onStatusLog: params.onStatusLog,
+    initialTreeDigest: treeDigest.digest,
+  });
+}
+
+export async function resumeAgentRun(
+  params: ResumeAgentRunParams,
+): Promise<AgentRunState> {
+  const runDir = getRunDir(params.workspaceCwd, params.runId);
+  const loaded = loadRunState(runDir);
+  if (!loaded) {
+    throw new Error(`Run "${params.runId}" not found or failed state.json validation.`);
+  }
+  const validation = validateModeModelConfig(params.config, loaded.mode);
+  if (!validation.ok) {
+    throw new ModeConfigGateError(
+      validation.mode,
+      validation.notice,
+      validation.missingRequired,
+      validation.invalidBindings,
+    );
+  }
+  const treeDigest = generateWorkspaceTreeDigest(params.workspaceCwd, runDir);
+  const existingCp = loadContinuationCheckpoint(runDir);
+
+  let resumedState: AgentRunState = {
+    ...loaded,
+    workspace: {
+      ...loaded.workspace,
+      workspace_tree_digest_path: treeDigest.path,
+    },
+  };
+  if (
+    resumedState.fsm_state === 'ABORTED' ||
+    resumedState.fsm_state === 'FAILED' ||
+    resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
+  ) {
+    const needsDiscovery =
+      (resumedState.discovery.explorer_artifacts.length === 0 && Boolean(validation.resolved.explorer)) ||
+      (resumedState.mode === 'orchestrator' &&
+        resumedState.discovery.researcher_artifacts.length === 0 &&
+        Boolean(validation.resolved.researcher));
+
+    if (resumedState.phases.length > 0 && resumedState.plan.user_approved) {
+      const allDone = resumedState.phases.every(
+        (p) => p.status === 'verified' || p.status === 'skipped',
+      );
+      const anyVerifying = resumedState.phases.some((p) => p.status === 'verifying');
+      const resetPhases =
+        resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
+          ? resumedState.phases.map((p) =>
+              p.status === 'blocked' || p.status === 'escalated'
+                ? { ...p, status: 'in_progress' as const, local_retry_count: 0 }
+                : p,
+            )
+          : resumedState.phases;
+      const nextFsm: FsmState =
+        allDone &&
+        resumedState.integration_verification.required &&
+        resumedState.integration_verification.status !== 'passed'
+          ? 'INTEGRATION_VERIFYING'
+          : anyVerifying
+            ? 'VERIFYING_PHASE'
+            : 'EXECUTING_PHASE';
+      resumedState = {
+        ...resumedState,
+        fsm_state: nextFsm,
+        phases: resetPhases,
+        ...(resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
+          ? {
+              circuit_breaker: {
+                ...resumedState.circuit_breaker,
+                tripped: false,
+                trip_reason: null,
+              },
+            }
+          : {}),
+      };
+    } else if (resumedState.phases.length > 0 && !resumedState.plan.user_approved) {
+      const rs = resumedState.plan.reviewer_status;
+      resumedState = {
+        ...resumedState,
+        fsm_state:
+          rs === 'approved' || rs === 'skipped' || rs === 'exhausted'
+            ? 'AWAITING_USER_APPROVAL'
+            : 'REVIEWING_PLAN',
+      };
+    } else {
+      resumedState = {
+        ...resumedState,
+        fsm_state: needsDiscovery ? 'DISCOVERING' : 'PLANNING',
+      };
+    }
+  }
+
+  return executeEngineLoop({
+    state: resumedState,
+    runDir,
+    resolvedModels: validation.resolved,
+    config: params.config,
+    effort: params.effort ?? params.config.effort ?? 'auto',
+    signal: params.signal ?? new AbortController().signal,
+    eventBus: params.eventBus ?? new OrchestratorEventBus(),
+    llmRunner: params.llmRunner,
+    sessionId: params.sessionId ?? existingCp?.sessionId,
+    onBeforeFileMutate: params.onBeforeFileMutate,
+    onApprovePlan: params.onApprovePlan,
+    onStatusLog: params.onStatusLog,
+    initialTreeDigest: treeDigest.digest,
+  });
+}
+
+interface InternalLoopParams {
+  state: AgentRunState;
+  runDir: string;
+  resolvedModels: Record<string, ResolvedModelBinding | null>;
+  config: OrthogonalisConfig;
+  effort: EffortLevel;
+  signal: AbortSignal;
+  eventBus: OrchestratorEventBus;
+  llmRunner?: LlmRunner;
+  sessionId?: string;
+  conversationContext?: string;
+  onBeforeFileMutate?: (absPath: string) => Promise<void>;
+  onApprovePlan?: (req: PlanApprovalRequest) => Promise<PlanApprovalDecision>;
+  onStatusLog?: (message: string) => void;
+  initialTreeDigest: string;
+}
+
+async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState> {
+  const {
+    runDir,
+    resolvedModels,
+    config,
+    effort,
+    signal,
+    eventBus,
+    llmRunner,
+    sessionId,
+    conversationContext,
+    onBeforeFileMutate,
+    onStatusLog,
+  } = ctx;
+  const workspaceCwd = ctx.state.workspace.root_path;
+  const fileState = new FileStateCache(120);
+  let state = ctx.state;
+  let treeDigest = ctx.initialTreeDigest;
+  let latestPlanPayload: OrchestratorPlanPayload | null =
+    state.phases.length > 0 ? toPlanPayloadFromState(state) : null;
+  let pendingRevisionFeedback: string[] = [];
+  const unlockedContracts = new Set<string>();
+  const warmCoderSessions = new Map<string, LlmMessage[]>();
+
+  const rootRole: TreeNodeRole = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';
+  const coderRole: TreeNodeRole = state.mode === 'orchestrator' ? 'coder' : 'executor';
+  let activeAgentRole: TreeNodeRole = rootRole;
+
+  eventBus.emit({
+    type: 'run_started',
+    runId: state.run_id,
+    mode: state.mode,
+    models: state.models,
+  });
+
+  const emitTransition = (fsmState: FsmState, extra?: {
+    phaseIndex?: number;
+    phaseTotal?: number;
+    activePhaseId?: string | null;
+    activePhaseTitle?: string | null;
+  }): AgentRunState => {
+    state = saveRunState(runDir, {
+      ...state,
+      fsm_state: fsmState,
+      ...(extra?.activePhaseId !== undefined ? { active_phase_id: extra.activePhaseId } : {}),
+    });
+    eventBus.emit({
+      type: 'fsm_transition',
+      fsmState,
+      sizingTier: state.sizing_tier,
+      phaseIndex: extra?.phaseIndex,
+      phaseTotal: extra?.phaseTotal ?? state.phases.length,
+      activePhaseId: extra?.activePhaseId ?? state.active_phase_id ?? null,
+      activePhaseTitle: extra?.activePhaseTitle,
+    });
+    return state;
+  };
+
+  const setEdge = (
+    edge: ActiveEdgeHighlight | null,
+    extras?: { retryCount?: number; maxRetries?: number; verifierTier?: 'skipped' | 'medium' | 'high' | 'auto' },
+  ) => {
+    eventBus.emit({
+      type: 'edge_active',
+      edge,
+      ...extras,
+    });
+  };
+
+  const recordUsage = (roleKey: string, treeRole: TreeNodeRole, usage: RoleSessionUsage) => {
+    state = saveRunState(runDir, addTelemetry(state, roleKey, usage));
+    eventBus.emit({
+      type: 'node_status',
+      role: treeRole,
+      status: 'active',
+      tokensDelta: usage.totalTokens,
+      costDeltaUsd: usage.costUsd,
+    });
+  };
+
+  const getBinding = (roleKey: string): ResolvedModelBinding => {
+    const b = resolvedModels[roleKey];
+    if (!b) {
+      throw new Error(`Missing resolved model binding for required role "${roleKey}".`);
+    }
+    return b;
+  };
+
+  const runExplorerPass = async (query: string, artifactName: string): Promise<{
+    artifactPath: string;
+    content: string;
+    aborted: boolean;
+  }> => {
+    const explorerBinding = resolvedModels.explorer;
+    if (!explorerBinding) {
+      return { artifactPath: '', content: '', aborted: false };
+    }
+    setEdge({ from: rootRole, to: 'explorer', label: 'discover', style: 'normal' });
+    eventBus.emit({
+      type: 'node_status',
+      role: 'explorer',
+      status: 'active',
+      detail: 'scanning...',
+      currentAction: 'Scanning codebase…',
+      logLine: '◎ Scanning workspace for relevant files and symbols',
+    });
+
+    const res = await runStructuredJsonRole<ExplorerOutput>({
+      role: 'explorer',
+      binding: explorerBinding,
+      config,
+      effort,
+      systemPrompt: EXPLORER_SYSTEM_PROMPT,
+      userPrompt: `## Discovery Query\n${query}\n\nKeep discovery concise (<= 6 tool steps) and emit your JSON report promptly.\n\n## Workspace Tree Digest\n${treeDigest}`,
+      registry: createExplorerRegistry(),
+      workspaceCwd,
+      fileState,
+      signal,
+      validator: validateExplorerOutput,
+      llmRunner,
+      maxSteps: 6,
+      idleTimeoutMs: 60_000,
+      onLog: (line) =>
+        eventBus.emit({ type: 'node_status', role: 'explorer', status: 'active', logLine: line }),
+      onUsage: (d) =>
+        eventBus.emit({
+          type: 'node_status',
+          role: 'explorer',
+          status: 'active',
+          tokensDelta: d.tokens,
+          costDeltaUsd: d.costUsd,
+        }),
+    });
+
+    state = saveRunState(runDir, addTelemetry(state, 'explorer', res.usage));
+    if (res.aborted) {
+      return { artifactPath: '', content: '', aborted: true };
+    }
+
+    if (!res.ok) {
+      eventBus.emit({
+        type: 'node_status',
+        role: 'explorer',
+        status: 'failed',
+        detail: 'failed',
+        logLine: `✕ ${res.error}`,
+      });
+      throw new Error(res.error);
+    }
+
+    const relArtifact = writeJsonArtifact(workspaceCwd, runDir, artifactName, res.value);
+    const jsonText = JSON.stringify(res.value, null, 2);
+    state = saveRunState(runDir, {
+      ...state,
+      discovery: {
+        ...state.discovery,
+        explorer_artifacts: [...state.discovery.explorer_artifacts, relArtifact],
+      },
+    });
+    eventBus.emit({
+      type: 'node_status',
+      role: 'explorer',
+      status: 'passed',
+      detail: `${res.value.relevant_files.length} files`,
+      currentAction: `Mapped ${res.value.relevant_files.length} files`,
+      logLine: `✓ Mapped ${res.value.relevant_files.length} relevant files: ${
+        res.value.relevant_files
+          .slice(0, 6)
+          .map((f) => f.path)
+          .join(', ') || '(greenfield workspace)'
+      }`,
+    });
+    return { artifactPath: relArtifact, content: jsonText, aborted: false };
+  };
+
+  const runResearcherPass = async (topic: string, artifactName: string): Promise<{
+    artifactPath: string;
+    content: string;
+    aborted: boolean;
+  }> => {
+    const researcherBinding = resolvedModels.researcher;
+    if (!researcherBinding) {
+      return { artifactPath: '', content: '', aborted: false };
+    }
+    setEdge({ from: rootRole, to: 'researcher', label: 'verify docs', style: 'normal' });
+    eventBus.emit({
+      type: 'node_status',
+      role: 'researcher',
+      status: 'active',
+      detail: 'researching...',
+      currentAction: 'Verifying dependencies & APIs…',
+      logLine: `◎ Verifying dependencies & APIs for task`,
+    });
+
+    const res = await runStructuredJsonRole<ResearcherOutput>({
+      role: 'researcher',
+      binding: researcherBinding,
+      config,
+      effort,
+      systemPrompt: RESEARCHER_SYSTEM_PROMPT,
+      userPrompt: `Verify only the essential dependencies, versions, and API signatures needed for:\n${topic}\n\nKeep research concise (<= 5 tool steps) and return your JSON report promptly.`,
+      registry: createResearcherRegistry(),
+      workspaceCwd,
+      fileState,
+      signal,
+      validator: validateResearcherOutput,
+      llmRunner,
+      maxSteps: 6,
+      idleTimeoutMs: 60_000,
+      onLog: (line) =>
+        eventBus.emit({ type: 'node_status', role: 'researcher', status: 'active', logLine: line }),
+      onUsage: (d) =>
+        eventBus.emit({
+          type: 'node_status',
+          role: 'researcher',
+          status: 'active',
+          tokensDelta: d.tokens,
+          costDeltaUsd: d.costUsd,
+        }),
+    });
+
+    state = saveRunState(runDir, addTelemetry(state, 'researcher', res.usage));
+    if (res.aborted) return { artifactPath: '', content: '', aborted: true };
+    if (!res.ok) {
+      eventBus.emit({
+        type: 'node_status',
+        role: 'researcher',
+        status: 'failed',
+        detail: 'failed',
+        logLine: `✕ ${res.error}`,
+      });
+      throw new Error(res.error);
+    }
+
+    const relArtifact = writeJsonArtifact(workspaceCwd, runDir, artifactName, res.value);
+    const jsonText = JSON.stringify(res.value, null, 2);
+    state = saveRunState(runDir, {
+      ...state,
+      discovery: {
+        ...state.discovery,
+        researcher_artifacts: [...state.discovery.researcher_artifacts, relArtifact],
+      },
+    });
+    eventBus.emit({
+      type: 'node_status',
+      role: 'researcher',
+      status: 'passed',
+      detail: `${res.value.verified_dependencies.length} deps`,
+      currentAction: `Verified ${res.value.verified_dependencies.length} dependencies`,
+      logLine: `✓ Verified dependencies: ${
+        res.value.verified_dependencies
+          .map((d) => `${d.package}@${d.recommended_version}`)
+          .join(', ') || '(standard library only)'
+      }`,
+    });
+    return { artifactPath: relArtifact, content: jsonText, aborted: false };
+  };
+
+  const loadDiscoveryArtifacts = () => ({
+    explorer: state.discovery.explorer_artifacts.map((p) => ({
+      name: p,
+      content: readArtifactText(workspaceCwd, p),
+    })),
+    researcher: state.discovery.researcher_artifacts.map((p) => ({
+      name: p,
+      content: readArtifactText(workspaceCwd, p),
+    })),
+  });
+
+  const handleAbort = (): AgentRunState => {
+    state = emitTransition('ABORTED');
+    eventBus.emit({
+      type: 'run_finished',
+      fsmState: 'ABORTED',
+      summary: 'Run aborted cleanly by user.',
+    });
+    return state;
+  };
+
+  try {
+    // ------------------------------------------------------------------
+    // 1. DISCOVERY (Parallel Explorer + Researcher when both configured)
+    // ------------------------------------------------------------------
+    if (
+      state.fsm_state === 'INIT' ||
+      state.fsm_state === 'CONFIG_CHECK' ||
+      state.fsm_state === 'DISCOVERING'
+    ) {
+      if (signal.aborted) return handleAbort();
+      emitTransition('DISCOVERING');
+      eventBus.emit({
+        type: 'node_status',
+        role: rootRole,
+        status: 'active',
+        detail: 'discovering codebase',
+        currentAction: 'Running discovery agents…',
+      });
+
+      const needExplorer =
+        state.discovery.explorer_artifacts.length === 0 && Boolean(resolvedModels.explorer);
+      const needResearcher =
+        state.mode === 'orchestrator' &&
+        state.discovery.researcher_artifacts.length === 0 &&
+        Boolean(resolvedModels.researcher);
+
+      const ctxExcerpt = conversationContext?.trim()
+        ? `\n\nPrior context:\n${conversationContext.trim().slice(0, 1500)}`
+        : '';
+
+      if (needExplorer && needResearcher) {
+        activeAgentRole = 'explorer';
+        const [expRes, resRes] = await Promise.allSettled([
+          runExplorerPass(
+            `Map the codebase relevant to: ${state.user_goal}${ctxExcerpt}`,
+            'explorer_initial',
+          ),
+          runResearcherPass(`${state.user_goal}${ctxExcerpt}`, 'researcher_initial'),
+        ]);
+        const rejectedReasons: unknown[] = [];
+        if (expRes.status === 'rejected') rejectedReasons.push(expRes.reason);
+        if (resRes.status === 'rejected') rejectedReasons.push(resRes.reason);
+        if (rejectedReasons.length > 0) {
+          const roleErr = rejectedReasons.find((r) => r instanceof RoleExecutionError);
+          throw roleErr ?? rejectedReasons[0];
+        }
+        if (
+          (expRes.status === 'fulfilled' && expRes.value.aborted) ||
+          (resRes.status === 'fulfilled' && resRes.value.aborted)
+        ) {
+          return handleAbort();
+        }
+      } else if (needExplorer) {
+        activeAgentRole = 'explorer';
+        const exp = await runExplorerPass(
+          `Map the codebase relevant to: ${state.user_goal}${ctxExcerpt}`,
+          'explorer_initial',
+        );
+        if (exp.aborted) return handleAbort();
+      } else if (needResearcher) {
+        activeAgentRole = 'researcher';
+        const resPass = await runResearcherPass(`${state.user_goal}${ctxExcerpt}`, 'researcher_initial');
+        if (resPass.aborted) return handleAbort();
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. PLANNING & REVIEW LOOP (until user_approved === true)
+    // ------------------------------------------------------------------
+    while (!state.plan.user_approved) {
+      if (signal.aborted) return handleAbort();
+
+      if (!latestPlanPayload || pendingRevisionFeedback.length > 0 || state.fsm_state === 'PLANNING') {
+        activeAgentRole = rootRole;
+        emitTransition('PLANNING');
+        const plannerKey = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';
+        const plannerBinding = getBinding(plannerKey);
+        eventBus.emit({
+          type: 'node_status',
+          role: rootRole,
+          status: 'active',
+          detail: 'planning...',
+          logLine: `Planning (v${state.plan.version + 1})`,
+        });
+        setEdge(null);
+
+        let submittedPlan: OrchestratorPlanPayload | null = null;
+        const registry = createOrchestratorRegistry({
+          onDispatchExplorer: resolvedModels.explorer
+            ? async (q) => {
+                const exp = await runExplorerPass(
+                  q,
+                  `explorer_plan_${state.discovery.explorer_artifacts.length + 1}`,
+                );
+                return exp.content || '(aborted)';
+              }
+            : undefined,
+          onDispatchResearcher:
+            state.mode === 'orchestrator' && resolvedModels.researcher
+              ? async (t) => {
+                  const rr = await runResearcherPass(
+                    t,
+                    `researcher_plan_${state.discovery.researcher_artifacts.length + 1}`,
+                  );
+                  return rr.content || '(aborted)';
+                }
+              : undefined,
+          onSubmitPlan: (plan) => {
+            submittedPlan = plan;
+          },
+        });
+
+        const artifacts = loadDiscoveryArtifacts();
+        const userMsg = buildOrchestratorPlanningUserMessage({
+          userGoal: state.user_goal,
+          workspaceDigest: treeDigest,
+          explorerArtifacts: artifacts.explorer,
+          researcherArtifacts: artifacts.researcher,
+          priorFeedback: pendingRevisionFeedback,
+          conversationContext,
+        });
+
+        const session = await runRoleSession({
+          role: plannerKey as AgentRoleName,
+          binding: plannerBinding,
+          config,
+          effort,
+          systemPrompt:
+            state.mode === 'orchestrator' ? ORCHESTRATOR_SYSTEM_PROMPT : PLANNER_SYSTEM_PROMPT,
+          userPrompt: userMsg,
+          registry,
+          workspaceCwd,
+          fileState,
+          signal,
+          llmRunner,
+          maxSteps: 14,
+          shouldStopAfterToolBatch: () => submittedPlan !== null,
+          onLog: (l) =>
+            eventBus.emit({ type: 'node_status', role: rootRole, status: 'active', logLine: l }),
+          onUsage: (d) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: rootRole,
+              status: 'active',
+              tokensDelta: d.tokens,
+              costDeltaUsd: d.costUsd,
+            }),
+        });
+
+        recordUsage(plannerKey, rootRole, session.usage);
+        if (session.aborted) return handleAbort();
+
+        if (!submittedPlan) {
+          const parsed = extractJsonFromText(session.finalText);
+          if (parsed.ok) {
+            const checked = validateOrchestratorPlanPayload(parsed.value);
+            if (checked.ok) submittedPlan = checked.value;
+          }
+        }
+
+        if (!submittedPlan) {
+          // One deterministic repair attempt if model returned prose instead of submit_plan
+          const repair = await runStructuredJsonRole<OrchestratorPlanPayload>({
+            role: plannerKey as AgentRoleName,
+            binding: plannerBinding,
+            config,
+            effort,
+            systemPrompt:
+              state.mode === 'orchestrator' ? ORCHESTRATOR_SYSTEM_PROMPT : PLANNER_SYSTEM_PROMPT,
+            userPrompt: `${userMsg}\n\nEmit ONLY a valid JSON object matching OrchestratorPlanPayload.`,
+            registry: new (await import('../tools/registry.js')).ToolRegistry(),
+            workspaceCwd,
+            fileState,
+            signal,
+            validator: validateOrchestratorPlanPayload,
+            llmRunner,
+            maxSteps: 1,
+          });
+          recordUsage(plannerKey, rootRole, repair.usage);
+          if (repair.aborted) return handleAbort();
+          if (!repair.ok) {
+            state = emitTransition('FAILED');
+            eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: repair.error });
+            return state;
+          }
+          submittedPlan = repair.value;
+        }
+
+        // Enforce /plan single-phase invariants
+        if (state.mode === 'plan') {
+          const first = submittedPlan.phases[0];
+          submittedPlan = {
+            ...submittedPlan,
+            sizing_tier: 'small',
+            execution_strategy: 'per_plan',
+            locked_contract_paths: [],
+            integration_checks: [],
+            phases: [
+              {
+                ...first,
+                phase_id: 'P1',
+                is_phase_zero: false,
+                depends_on: [],
+              },
+            ],
+          };
+        }
+
+        latestPlanPayload = submittedPlan;
+        pendingRevisionFeedback = [];
+        const phases = buildPhasesFromPlan(submittedPlan, state.mode);
+        const integrationRequired =
+          state.mode === 'orchestrator' &&
+          (submittedPlan.sizing_tier === 'large' || submittedPlan.integration_checks.length > 0);
+
+        state = saveRunState(runDir, {
+          ...state,
+          fsm_state: 'CLASSIFYING_TIER',
+          sizing_tier: submittedPlan.sizing_tier,
+          execution_strategy: submittedPlan.execution_strategy,
+          workspace: {
+            ...state.workspace,
+            locked_contract_paths: submittedPlan.locked_contract_paths.map(normalizeRepoPath),
+          },
+          plan: {
+            ...state.plan,
+            version: state.plan.version + 1,
+            reviewer_status:
+              state.mode === 'plan' || submittedPlan.sizing_tier === 'small'
+                ? 'skipped'
+                : 'pending',
+          },
+          phases,
+          integration_verification: {
+            ...state.integration_verification,
+            required: integrationRequired,
+            status: integrationRequired ? 'pending' : 'skipped',
+            commands: [...submittedPlan.integration_checks],
+          },
+        });
+        const planMdAbs = writePlanMarkdown(runDir, state, submittedPlan);
+        state = saveRunState(runDir, {
+          ...state,
+          plan: {
+            ...state.plan,
+            plan_md_path: planMdAbs,
+          },
+        });
+        eventBus.emit({
+          type: 'node_status',
+          role: rootRole,
+          status: 'active',
+          detail: `plan v${state.plan.version} (${submittedPlan.sizing_tier})`,
+          currentAction: `Submitted ${phases.length}-phase ${submittedPlan.sizing_tier} plan (v${state.plan.version})`,
+          logLine: `Plan v${state.plan.version} (${submittedPlan.sizing_tier} · ${phases.length} phase${phases.length === 1 ? '' : 's'})`,
+        });
+        for (const ph of phases) {
+          eventBus.emit({
+            type: 'node_status',
+            role: rootRole,
+            status: 'active',
+            logLine: `  ${ph.phase_id} · ${ph.title}`,
+          });
+        }
+        onStatusLog?.(`Plan v${state.plan.version} (${submittedPlan.sizing_tier}, ${phases.length} phases)`);
+      }
+
+      // Adversarial Fresh-Context Plan Review (Medium / Large in /orchestrator)
+      if (
+        state.mode === 'orchestrator' &&
+        state.sizing_tier !== 'small' &&
+        state.plan.reviewer_status !== 'approved' &&
+        state.plan.reviewer_status !== 'skipped' &&
+        state.plan.reviewer_status !== 'exhausted' &&
+        latestPlanPayload
+      ) {
+        emitTransition('REVIEWING_PLAN');
+        setEdge({ from: rootRole, to: 'plan_reviewer', label: 'audit plan', style: 'normal' });
+        eventBus.emit({
+          type: 'node_status',
+          role: 'plan_reviewer',
+          status: 'active',
+          detail: `reviewing (${state.plan.review_iterations + 1}/${state.plan.max_review_iterations})`,
+        });
+
+        const reviewerBinding = getBinding('plan_reviewer');
+        activeAgentRole = 'plan_reviewer';
+        const artifacts = loadDiscoveryArtifacts();
+        // STRICT FRESH CONTEXT: Zero Orchestrator CoT passed!
+        const reviewRes = await runStructuredJsonRole<PlanReviewerOutput>({
+          role: 'plan_reviewer',
+          binding: reviewerBinding,
+          config,
+          effort,
+          systemPrompt: PLAN_REVIEWER_SYSTEM_PROMPT,
+          userPrompt: buildPlanReviewerUserMessage({
+            userGoal: state.user_goal,
+            explorerArtifacts: artifacts.explorer,
+            researcherArtifacts: artifacts.researcher,
+            plan: latestPlanPayload,
+          }),
+          registry: createPlanReviewerRegistry(),
+          workspaceCwd,
+          fileState,
+          signal,
+          validator: validatePlanReviewerOutput,
+          llmRunner,
+          maxSteps: 1,
+          onLog: (l) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: 'plan_reviewer',
+              status: 'active',
+              logLine: l,
+            }),
+          onUsage: (d) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: 'plan_reviewer',
+              status: 'active',
+              tokensDelta: d.tokens,
+              costDeltaUsd: d.costUsd,
+            }),
+        });
+
+        recordUsage('plan_reviewer', 'plan_reviewer', reviewRes.usage);
+        if (reviewRes.aborted) return handleAbort();
+
+        if (!reviewRes.ok) {
+          state = emitTransition('FAILED');
+          eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: reviewRes.error });
+          return state;
+        }
+
+        const nextIter = state.plan.review_iterations + 1;
+        if (reviewRes.value.verdict === 'APPROVE') {
+          state = saveRunState(runDir, {
+            ...state,
+            plan: {
+              ...state.plan,
+              review_iterations: nextIter,
+              reviewer_status: 'approved',
+              last_reviewer_defects: [],
+            },
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'plan_reviewer',
+            status: 'passed',
+            detail: `approved (${nextIter})`,
+            currentAction: `Approved plan v${state.plan.version}`,
+            logLine: `✓ Plan approved (${reviewRes.value.stress_test_failure_modes.length} failure modes stress-tested)`,
+          });
+        } else {
+          const defects = [
+            ...reviewRes.value.grounding_check.ungrounded_references.map(
+              (u) => `Ungrounded reference: ${u}`,
+            ),
+            ...reviewRes.value.required_revisions.map(
+              (r) => `[${r.phase_id}] ${r.defect} -> ${r.concrete_fix}`,
+            ),
+          ];
+          if (nextIter < state.plan.max_review_iterations) {
+            state = saveRunState(runDir, {
+              ...state,
+              fsm_state: 'PLANNING',
+              plan: {
+                ...state.plan,
+                review_iterations: nextIter,
+                reviewer_status: 'revise',
+                last_reviewer_defects: defects,
+              },
+            });
+            pendingRevisionFeedback = defects;
+            eventBus.emit({
+              type: 'node_status',
+              role: 'plan_reviewer',
+              status: 'retrying',
+              detail: `revise (${nextIter}/${state.plan.max_review_iterations})`,
+              logLine: `Requested revisions (${defects.length})`,
+            });
+            continue;
+          }
+
+          state = saveRunState(runDir, {
+            ...state,
+            plan: {
+              ...state.plan,
+              review_iterations: nextIter,
+              reviewer_status: 'exhausted',
+              last_reviewer_defects: defects,
+            },
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'plan_reviewer',
+            status: 'escalated',
+            detail: `exhausted (${nextIter})`,
+            logLine: 'Max review iterations reached; escalating to user approval',
+          });
+        }
+      }
+
+      // Human Approval Gate
+      const needsUserApproval =
+        !state.auto_approve &&
+        (state.mode === 'plan' ||
+          state.sizing_tier !== 'small' ||
+          state.plan.reviewer_status === 'exhausted');
+
+      if (needsUserApproval && ctx.onApprovePlan && latestPlanPayload) {
+        emitTransition('AWAITING_USER_APPROVAL');
+        setEdge(null);
+        eventBus.emit({
+          type: 'node_status',
+          role: rootRole,
+          status: 'active',
+          detail: 'awaiting approval',
+        });
+
+        const decision = await ctx.onApprovePlan({
+          runId: state.run_id,
+          mode: state.mode,
+          plan: latestPlanPayload,
+          planMarkdown: readPlanMarkdown(runDir),
+          reviewerExhausted: state.plan.reviewer_status === 'exhausted',
+          reviewerDefects: state.plan.last_reviewer_defects ?? [],
+        });
+
+        if (signal.aborted || decision.action === 'cancel') {
+          return handleAbort();
+        }
+        if (decision.action === 'revise') {
+          pendingRevisionFeedback = [decision.feedback];
+          state = saveRunState(runDir, {
+            ...state,
+            fsm_state: 'PLANNING',
+            plan: {
+              ...state.plan,
+              reviewer_status:
+                state.mode === 'plan' || state.sizing_tier === 'small' ? 'skipped' : 'pending',
+            },
+          });
+          continue;
+        }
+      }
+
+      state = saveRunState(runDir, {
+        ...state,
+        plan: { ...state.plan, user_approved: true },
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // 3. PER-PHASE EXECUTION & VERIFICATION LOOP
+    // ------------------------------------------------------------------
+    while (true) {
+      if (signal.aborted) return handleAbort();
+
+      const nextPhase = selectNextRunnablePhase(state.phases);
+      if (!nextPhase) {
+        break;
+      }
+
+      const phaseIdx = state.phases.findIndex((p) => p.phase_id === nextPhase.phase_id);
+      let phase = state.phases[phaseIdx];
+
+      const resumingVerifier = phase.status === 'verifying' && Boolean(phase.git_base_ref);
+      const hadExistingCoderSession = Boolean(phase.coder_session_id);
+      let isResumingInProgressPhase = false;
+      if (!phase.git_base_ref) {
+        const baseRef = await captureCheckpoint(
+          workspaceCwd,
+          runDir,
+          state.workspace.vcs_mode,
+          `${phase.phase_id}_base`,
+        );
+        phase = {
+          ...phase,
+          status: 'in_progress',
+          git_base_ref: baseRef,
+          coder_session_id: phase.coder_session_id ?? `coder_${phase.phase_id}_${Date.now()}`,
+        };
+      } else {
+        isResumingInProgressPhase = !resumingVerifier;
+        phase = {
+          ...phase,
+          status: resumingVerifier ? 'verifying' : 'in_progress',
+          coder_session_id: phase.coder_session_id ?? `coder_${phase.phase_id}_${Date.now()}`,
+        };
+      }
+
+      const updatePhase = (updated: PhaseState) => {
+        phase = updated;
+        state = saveRunState(runDir, {
+          ...state,
+          active_phase_id: updated.phase_id,
+          phases: state.phases.map((p) => (p.phase_id === updated.phase_id ? updated : p)),
+        });
+      };
+      updatePhase(phase);
+
+      if (!resumingVerifier) {
+        emitTransition('EXECUTING_PHASE', {
+          phaseIndex: phase.index + 1,
+          phaseTotal: state.phases.length,
+          activePhaseId: phase.phase_id,
+          activePhaseTitle: phase.title,
+        });
+      }
+
+      const coderKey = state.mode === 'orchestrator' ? 'coder' : 'executor';
+      const coderBinding = getBinding(coderKey);
+      const coderSessionKey = phase.coder_session_id!;
+      let warmMessages = warmCoderSessions.get(coderSessionKey);
+      let hydratedFromDisk = false;
+      if (!warmMessages && isResumingInProgressPhase && hadExistingCoderSession) {
+        const persisted = loadCoderSessionMessages(runDir, phase.phase_id);
+        if (persisted && persisted.length > 1) {
+          warmMessages = persisted;
+          warmCoderSessions.set(coderSessionKey, warmMessages);
+          hydratedFromDisk = true;
+        }
+      }
+      if (!warmMessages) {
+        warmMessages = [{ role: 'system', content: CODER_SYSTEM_PROMPT }];
+        warmCoderSessions.set(coderSessionKey, warmMessages);
+      }
+
+      let pendingCoderPrompt = buildCoderPhaseUserMessage({
+        userGoal: state.user_goal,
+        phase,
+        planMarkdown: readPlanMarkdown(runDir),
+        decisionsMarkdown: readDecisionsMarkdown(runDir),
+        workspaceDigest: treeDigest,
+        lockedContractPaths: state.workspace.locked_contract_paths,
+      });
+
+      if (isResumingInProgressPhase && phase.git_base_ref) {
+        const partialDiff = await computePhaseDiff(
+          workspaceCwd,
+          runDir,
+          state.workspace.vcs_mode,
+          phase.git_base_ref,
+        );
+        const cp = loadContinuationCheckpoint(runDir);
+        if (partialDiff.changedFiles.length > 0 || cp || hydratedFromDisk) {
+          const continuationBlock = [
+            '## Continuation Context (Resumed After Interruption)',
+            cp
+              ? `- Last checkpointed action (${cp.updatedAt}): ${cp.lastAction}`
+              : '- Resuming phase from persisted state.',
+            ...(cp && cp.recentActions.length > 0
+              ? ['- Recent completed steps:', ...cp.recentActions.slice(-6).map((a) => `  - ${a}`)]
+              : []),
+            ...(partialDiff.changedFiles.length > 0
+              ? [
+                  `- Files already created/modified on disk since phase start: ${partialDiff.changedFiles.join(', ')}`,
+                  '- Inspect existing files with `read` before continuing; do not redo finished work.',
+                ]
+              : []),
+          ].join('\n');
+          pendingCoderPrompt = hydratedFromDisk
+            ? `${continuationBlock}\n\nContinue implementing ${phase.phase_id} (${phase.title}) from where you left off without repeating completed work. Run all deterministic checks and call \`pass_over\` when ready.`
+            : `${continuationBlock}\n\n${pendingCoderPrompt}`;
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'active',
+            currentAction: `Resuming ${phase.phase_id} from checkpoint`,
+            logLine: `◌ Resuming ${phase.phase_id} (${partialDiff.changedFiles.length} file(s) on disk${hydratedFromDisk ? ', warm session restored' : ''})`,
+          });
+        }
+      }
+
+      let phaseFinished = false;
+      let skipCoderForVerifierResume = resumingVerifier;
+      while (!phaseFinished) {
+        if (signal.aborted) return handleAbort();
+
+        let passOverPayload: CoderPassOverPayload | null = null;
+        let escalatedPayload: EscalateBlockerPayload | null = null;
+
+        if (skipCoderForVerifierResume) {
+          skipCoderForVerifierResume = false;
+          activeAgentRole = 'verifier';
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'active',
+            currentAction: `Resuming verification for ${phase.phase_id}…`,
+            logLine: `◌ Resuming verification directly on Verifier for ${phase.phase_id}`,
+          });
+        } else {
+          activeAgentRole = coderRole;
+          // Increment step counter before Coder turn
+          state = saveRunState(runDir, {
+            ...state,
+            circuit_breaker: {
+              ...state.circuit_breaker,
+              current_steps: state.circuit_breaker.current_steps + 1,
+            },
+          });
+
+          setEdge(
+            {
+              from: rootRole,
+              to: coderRole,
+              label: `${phase.phase_id}`,
+              style: phase.local_retry_count > 0 ? 'retry' : 'normal',
+            },
+            { retryCount: phase.local_retry_count, maxRetries: phase.max_local_retries },
+          );
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: phase.local_retry_count > 0 ? 'retrying' : 'active',
+            detail:
+              phase.local_retry_count > 0
+                ? `fixing (${phase.local_retry_count}/${phase.max_local_retries})`
+                : `editing ${phase.phase_id}...`,
+            logLine: `Coder turn for ${phase.phase_id} (attempt ${phase.attempt_history.length + 1})`,
+          });
+
+          const coderRegistry = createCoderRegistry({
+            onPassOver: (p) => {
+              passOverPayload = p;
+            },
+            onEscalateBlocker: (e) => {
+              escalatedPayload = e;
+            },
+          });
+
+          const recentCheckpointActions: string[] = [];
+          const coderRes = await runRoleSession({
+            role: coderKey as AgentRoleName,
+            binding: coderBinding,
+            config,
+            effort,
+            systemPrompt: CODER_SYSTEM_PROMPT,
+            userPrompt: pendingCoderPrompt,
+            warmMessages,
+            registry: coderRegistry,
+            workspaceCwd,
+            fileState,
+            signal,
+            llmRunner,
+            maxSteps: 20,
+            shouldStopAfterToolBatch: () =>
+              passOverPayload !== null || escalatedPayload !== null,
+            onBeforeFileMutate,
+            onStepCheckpoint: (summary) => {
+              recentCheckpointActions.push(summary);
+              if (recentCheckpointActions.length > 10) recentCheckpointActions.shift();
+              saveContinuationCheckpoint(runDir, {
+                updatedAt: new Date().toISOString(),
+                activeRole: coderRole,
+                phaseId: phase.phase_id,
+                lastAction: summary,
+                recentActions: [...recentCheckpointActions],
+                ...(sessionId ? { sessionId } : {}),
+              });
+            },
+            onMessagesUpdated: (msgs) => {
+              saveCoderSessionMessages(runDir, phase.phase_id, msgs);
+            },
+            onToolOutput: ({ output }) =>
+              eventBus.emit({
+                type: 'node_status',
+                role: coderRole,
+                status: 'active',
+                outputText: output,
+              }),
+            onLog: (l) =>
+              eventBus.emit({ type: 'node_status', role: coderRole, status: 'active', logLine: l }),
+            onUsage: (d) =>
+              eventBus.emit({
+                type: 'node_status',
+                role: coderRole,
+                status: 'active',
+                tokensDelta: d.tokens,
+                costDeltaUsd: d.costUsd,
+              }),
+          });
+
+          recordUsage(coderKey, coderRole, coderRes.usage);
+          if (coderRes.aborted) return handleAbort();
+        }
+
+        // Compute ground-truth diff regardless of Coder self-report
+        const diff = await computePhaseDiff(
+          workspaceCwd,
+          runDir,
+          state.workspace.vcs_mode,
+          phase.git_base_ref!,
+        );
+
+        // 3a. Coder invoked escalate_blocker
+        if (escalatedPayload !== null) {
+          const esc = escalatedPayload as EscalateBlockerPayload;
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            deterministic_passed: false,
+            error_signature_sha256: hashErrorSignature(esc.reason),
+            verifier_tier: 'skipped',
+            verifier_verdict: 'CODER_ESCALATED',
+            summary: esc.reason,
+          };
+          updatePhase({
+            ...phase,
+            status: 'escalated',
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+
+          setEdge({ from: coderRole, to: rootRole, label: 'escalate', style: 'escalate' });
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'escalated',
+            detail: 'escalated blocker',
+            logLine: `Escalated: ${esc.reason}`,
+          });
+
+          const escResult = await handleEscalation({
+            reason: esc.reason,
+            affectedContracts: esc.affected_contracts,
+            suggestedChange: esc.suggested_change,
+            phase,
+          });
+          if (escResult === 'aborted') return handleAbort();
+          if (escResult === 'blocked') return state;
+          phaseFinished = true;
+          break;
+        }
+
+        // 3b. Silent Locked Contract Drift Check BEFORE Verifier even runs
+        const contractViolations = phase.is_phase_zero
+          ? []
+          : checkLockedContractViolations(
+              diff.changedFiles,
+              state.workspace.locked_contract_paths,
+              unlockedContracts,
+            );
+        if (contractViolations.length > 0) {
+          const reason = `Coder modified locked Phase 0 contract path(s) without approved escalation: ${contractViolations.join(', ')}`;
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            locked_contract_violated: true,
+            deterministic_passed: false,
+            error_signature_sha256: hashErrorSignature(reason),
+            verifier_tier: 'skipped',
+            verifier_verdict: 'ARCHITECTURAL_FAIL',
+            summary: reason,
+          };
+          updatePhase({
+            ...phase,
+            status: 'escalated',
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'escalated',
+            detail: 'contract violation',
+            logLine: reason,
+          });
+
+          const escResult = await handleEscalation({
+            reason,
+            affectedContracts: contractViolations,
+            suggestedChange: 'Unlock only required paths or revert edits to locked contracts.',
+            phase,
+          });
+          if (escResult === 'aborted') return handleAbort();
+          if (escResult === 'blocked') return state;
+          phaseFinished = true;
+          break;
+        }
+
+        // 3c. Harness Deterministic Self-Check Gate
+        emitTransition('VERIFYING_PHASE', {
+          phaseIndex: phase.index + 1,
+          phaseTotal: state.phases.length,
+          activePhaseId: phase.phase_id,
+          activePhaseTitle: phase.title,
+        });
+
+        const detOutputs = await runDeterministicChecks(
+          phase.deterministic_checks,
+          workspaceCwd,
+          signal,
+        );
+        for (const d of detOutputs) {
+          const detOut = [d.stdout, d.stderr].filter((s) => s.trim()).join('\n').trim();
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'active',
+            logLine: `${d.passed ? '✓' : '✕'} check: ${d.command} (exit=${d.exitCode}, ${d.durationMs}ms)`,
+            ...(detOut ? { outputText: detOut } : {}),
+          });
+        }
+        if (signal.aborted || detOutputs.some((o) => o.aborted)) {
+          return handleAbort();
+        }
+        const detFailed = detOutputs.filter((o) => !o.passed);
+        const detPassed = detFailed.length === 0;
+
+        if (!detPassed) {
+          const combinedErr = detFailed
+            .map((f) => `${f.command} (exit ${f.exitCode})\n${f.stdout}\n${f.stderr}`)
+            .join('\n---\n');
+          const errSig = hashErrorSignature(combinedErr);
+          const breaker = evaluateCircuitBreaker({
+            breaker: state.circuit_breaker,
+            attemptHistory: phase.attempt_history,
+            diffSha256: diff.diffSha256,
+            errorSignatureSha256: errSig,
+            totalTokensUsed: totalTokensFromTelemetry(state),
+          });
+
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            deterministic_passed: false,
+            error_signature_sha256: errSig,
+            verifier_tier: 'skipped',
+            verifier_verdict: breaker.tripped ? 'CIRCUIT_BREAKER' : 'LOCAL_FAIL',
+            summary: detFailed.map((f) => `${f.command}: exit ${f.exitCode}`).join('; '),
+          };
+
+          if (breaker.tripped || phase.local_retry_count >= phase.max_local_retries) {
+            state = saveRunState(runDir, {
+              ...state,
+              circuit_breaker: breaker.tripped
+                ? { ...state.circuit_breaker, tripped: true, trip_reason: breaker.detail }
+                : state.circuit_breaker,
+            });
+            updatePhase({
+              ...phase,
+              status: 'escalated',
+              attempt_history: [...phase.attempt_history, attemptRec],
+            });
+            const escReason = breaker.tripped
+              ? `Circuit breaker tripped: ${breaker.detail}`
+              : `Deterministic checks failed after ${phase.max_local_retries} retries: ${attemptRec.summary}`;
+            const escResult = await handleEscalation({
+              reason: escReason,
+              affectedContracts: [],
+              suggestedChange: 'Inspect failing deterministic checks and adjust plan or contracts.',
+              phase,
+            });
+            if (escResult === 'aborted') return handleAbort();
+            if (escResult === 'blocked') return state;
+            phaseFinished = true;
+            break;
+          }
+
+          updatePhase({
+            ...phase,
+            status: 'in_progress',
+            local_retry_count: phase.local_retry_count + 1,
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          pendingCoderPrompt = buildCoderRetryUserMessage({
+            attempt: phase.attempt_history.length + 1,
+            defects: [],
+            deterministicFailures: detFailed.map((f) => ({
+              command: f.command,
+              exitCode: f.exitCode,
+              output: `${f.stdout}\n${f.stderr}`.trim(),
+            })),
+          });
+          continue;
+        }
+
+        // 3d. Deterministic Autoclassify Router
+        const route = classifyVerifierTier({
+          mode: state.mode,
+          verifierModelConfigured:
+            state.mode === 'orchestrator' ? true : Boolean(resolvedModels.verifier),
+          sizingTier: state.sizing_tier,
+          isPhaseZero: phase.is_phase_zero,
+          isIntegrationPass: false,
+          retryCount: phase.local_retry_count,
+          changedFiles: diff.changedFiles,
+          changedLines: diff.changedLines,
+          diffText: diff.diffText,
+          lockedContractPaths: state.workspace.locked_contract_paths,
+          deterministicPassed: detPassed,
+        });
+
+        setEdge(
+          { from: coderRole, to: 'verifier', label: 'diff + tests', style: 'diff' },
+          {
+            retryCount: phase.local_retry_count,
+            maxRetries: phase.max_local_retries,
+            verifierTier: route.tier,
+          },
+        );
+
+        if (route.tier === 'skipped') {
+          const verifiedRef = await captureCheckpoint(
+            workspaceCwd,
+            runDir,
+            state.workspace.vcs_mode,
+            `${phase.phase_id}_verified`,
+          );
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            deterministic_passed: true,
+            error_signature_sha256: null,
+            verifier_tier: 'skipped',
+            verifier_routing_reasons: route.reasons,
+            verifier_verdict: 'PASS',
+            summary: `Verifier skipped (${route.reasons.join(', ')})`,
+          };
+          updatePhase({
+            ...phase,
+            status: 'verified',
+            git_verified_ref: verifiedRef,
+            coder_session_id: null,
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          warmCoderSessions.delete(coderSessionKey);
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'passed',
+            detail: `${phase.phase_id} done`,
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'skipped',
+            detail: 'skipped (trivial)',
+          });
+          phaseFinished = true;
+          break;
+        }
+
+        const verifierKey =
+          state.mode === 'plan'
+            ? 'verifier'
+            : route.tier === 'high'
+              ? 'verifier_high'
+              : 'verifier_medium';
+        const verifierBinding = getBinding(verifierKey);
+        activeAgentRole = 'verifier';
+        updatePhase({ ...phase, status: 'verifying' });
+        emitTransition('VERIFYING_PHASE', {
+          phaseIndex: phase.index + 1,
+          phaseTotal: state.phases.length,
+          activePhaseId: phase.phase_id,
+          activePhaseTitle: phase.title,
+        });
+        saveContinuationCheckpoint(runDir, {
+          updatedAt: new Date().toISOString(),
+          activeRole: 'verifier',
+          phaseId: phase.phase_id,
+          lastAction: `Verifying ${phase.phase_id}`,
+          recentActions: [],
+          ...(sessionId ? { sessionId } : {}),
+        });
+
+        eventBus.emit({
+          type: 'node_status',
+          role: coderRole,
+          status: 'passed',
+          detail: `awaiting verifier`,
+          currentAction: `Handed off ${phase.phase_id} to Verifier`,
+        });
+        eventBus.emit({
+          type: 'node_status',
+          role: 'verifier',
+          status: 'active',
+          modelAlias: verifierBinding.modelRef.modelId,
+          detail: `auditing (${route.tier.toUpperCase()})`,
+          currentAction: `Auditing ${phase.phase_id} (${route.tier.toUpperCase()})…`,
+          logLine: `◌ Auditing ${phase.phase_id} (${route.tier.toUpperCase()}: ${route.reasons.join(', ')})`,
+        });
+
+        // STRICT FRESH CONTEXT: zero Coder history, harness-computed diff & outputs only
+        const verifierPrompt = buildVerifierUserMessage({
+          verificationScope: 'PHASE',
+          state,
+          phase,
+          decisionsMarkdown: readDecisionsMarkdown(runDir),
+          diffStat: diff.statSummary,
+          diffText: diff.diffText,
+          diffTruncated: diff.truncated,
+          excludedStatLines: diff.excludedStatLines,
+          deterministicOutputs: detOutputs.map((o) => ({
+            command: o.command,
+            exitCode: o.exitCode,
+            stdout: o.stdout,
+            stderr: o.stderr,
+          })),
+          coderNotes: (passOverPayload as CoderPassOverPayload | null)?.notes_for_verifier,
+        });
+
+        const verRes = await runStructuredJsonRole<VerifierOutput>({
+          role: 'verifier',
+          binding: verifierBinding,
+          config,
+          effort,
+          systemPrompt: VERIFIER_SYSTEM_PROMPT,
+          userPrompt: verifierPrompt,
+          registry: createVerifierRegistry(),
+          workspaceCwd,
+          fileState,
+          signal,
+          validator: validateVerifierOutput,
+          llmRunner,
+          maxSteps: 10,
+          onLog: (l) =>
+            eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
+          onUsage: (d) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: 'verifier',
+              status: 'active',
+              tokensDelta: d.tokens,
+              costDeltaUsd: d.costUsd,
+            }),
+        });
+
+        recordUsage(verifierKey, 'verifier', verRes.usage);
+        if (verRes.aborted) return handleAbort();
+        if (!verRes.ok) {
+          state = emitTransition('FAILED');
+          eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: verRes.error });
+          return state;
+        }
+
+        const verdict = verRes.value;
+        if (verdict.verdict === 'PASS') {
+          const verifiedRef = await captureCheckpoint(
+            workspaceCwd,
+            runDir,
+            state.workspace.vcs_mode,
+            `${phase.phase_id}_verified`,
+          );
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            deterministic_passed: true,
+            error_signature_sha256: null,
+            verifier_tier: route.tier,
+            verifier_routing_reasons: route.reasons,
+            verifier_verdict: 'PASS',
+            summary: 'Verified cleanly',
+          };
+          updatePhase({
+            ...phase,
+            status: 'verified',
+            git_verified_ref: verifiedRef,
+            coder_session_id: null,
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          warmCoderSessions.delete(coderSessionKey);
+
+          if (phase.is_phase_zero && state.workspace.locked_contract_paths.length === 0) {
+            state = saveRunState(runDir, {
+              ...state,
+              workspace: {
+                ...state.workspace,
+                locked_contract_paths: [...phase.owned_paths],
+              },
+            });
+          }
+
+          eventBus.emit({
+            type: 'node_status',
+            role: coderRole,
+            status: 'passed',
+            detail: `${phase.phase_id} verified`,
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'passed',
+            detail: 'PASS',
+            currentAction: `${phase.phase_id} verified cleanly`,
+            logLine: `✓ Verification PASS — ${verdict.criteria_audit.filter((c) => c.status === 'met').length}/${verdict.criteria_audit.length || 1} criteria met`,
+          });
+          phaseFinished = true;
+          break;
+        }
+
+        if (verdict.verdict === 'ARCHITECTURAL_FAIL') {
+          const reason = verdict.escalation_reason || 'Verifier returned ARCHITECTURAL_FAIL.';
+          const attemptRec: PhaseAttemptRecord = {
+            attempt: phase.attempt_history.length + 1,
+            timestamp: new Date().toISOString(),
+            diff_sha256: diff.diffSha256,
+            changed_files: diff.changedFiles,
+            changed_lines: diff.changedLines,
+            deterministic_passed: true,
+            error_signature_sha256: hashErrorSignature(reason),
+            verifier_tier: route.tier,
+            verifier_routing_reasons: route.reasons,
+            verifier_verdict: 'ARCHITECTURAL_FAIL',
+            summary: reason,
+          };
+          updatePhase({
+            ...phase,
+            status: 'escalated',
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          setEdge({ from: 'verifier', to: rootRole, label: 'arch fail', style: 'escalate' });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'escalated',
+            detail: 'ARCH FAIL',
+            logLine: reason,
+          });
+          const escResult = await handleEscalation({
+            reason,
+            affectedContracts: state.workspace.locked_contract_paths,
+            suggestedChange:
+              verdict.defects.map((d) => `${d.location}: ${d.required_fix}`).join('; ') ||
+              'Revise phase contracts and plan.',
+            phase,
+          });
+          if (escResult === 'aborted') return handleAbort();
+          if (escResult === 'blocked') return state;
+          phaseFinished = true;
+          break;
+        }
+
+        // LOCAL_FAIL -> Circuit Breaker check + warm Coder retry
+        const defectText = verdict.defects
+          .map((d) => `${d.category}:${d.location}:${d.description}`)
+          .join('\n');
+        const errSig = hashErrorSignature(defectText || 'LOCAL_FAIL');
+        const breaker = evaluateCircuitBreaker({
+          breaker: state.circuit_breaker,
+          attemptHistory: phase.attempt_history,
+          diffSha256: diff.diffSha256,
+          errorSignatureSha256: errSig,
+          totalTokensUsed: totalTokensFromTelemetry(state),
+        });
+
+        const attemptRec: PhaseAttemptRecord = {
+          attempt: phase.attempt_history.length + 1,
+          timestamp: new Date().toISOString(),
+          diff_sha256: diff.diffSha256,
+          changed_files: diff.changedFiles,
+          changed_lines: diff.changedLines,
+          deterministic_passed: true,
+          error_signature_sha256: errSig,
+          verifier_tier: route.tier,
+          verifier_routing_reasons: route.reasons,
+          verifier_verdict: breaker.tripped ? 'CIRCUIT_BREAKER' : 'LOCAL_FAIL',
+          summary: `${verdict.defects.length} defect(s)`,
+        };
+
+        if (breaker.tripped || phase.local_retry_count >= phase.max_local_retries) {
+          state = saveRunState(runDir, {
+            ...state,
+            circuit_breaker: breaker.tripped
+              ? { ...state.circuit_breaker, tripped: true, trip_reason: breaker.detail }
+              : state.circuit_breaker,
+          });
+          updatePhase({
+            ...phase,
+            status: 'escalated',
+            attempt_history: [...phase.attempt_history, attemptRec],
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'failed',
+            detail: breaker.tripped ? 'CIRCUIT BREAKER' : 'RETRIES EXHAUSTED',
+            logLine: breaker.detail ?? 'Local retry budget exhausted',
+          });
+          const escResult = await handleEscalation({
+            reason:
+              breaker.detail ??
+              `Local retry budget (${phase.max_local_retries}) exhausted on ${phase.phase_id}.`,
+            affectedContracts: [],
+            suggestedChange:
+              verdict.defects.map((d) => d.required_fix).join('; ') || 'Replan phase.',
+            phase,
+          });
+          if (escResult === 'aborted') return handleAbort();
+          if (escResult === 'blocked') return state;
+          phaseFinished = true;
+          break;
+        }
+
+        // Route defects directly back to the SAME warm Coder session
+        updatePhase({
+          ...phase,
+          status: 'in_progress',
+          local_retry_count: phase.local_retry_count + 1,
+          attempt_history: [...phase.attempt_history, attemptRec],
+        });
+        setEdge(
+          { from: 'verifier', to: coderRole, label: `fix (${phase.local_retry_count}/${phase.max_local_retries})`, style: 'retry' },
+          { retryCount: phase.local_retry_count, maxRetries: phase.max_local_retries, verifierTier: route.tier },
+        );
+        eventBus.emit({
+          type: 'node_status',
+          role: 'verifier',
+          status: 'retrying',
+          detail: `LOCAL_FAIL (${verdict.defects.length})`,
+          currentAction: `Returned ${verdict.defects.length} defect(s) to ${coderRole}`,
+          logLine: `✕ Verification LOCAL_FAIL: ${
+            verdict.defects
+              .slice(0, 3)
+              .map((d) => `${d.id} [${d.location}] ${d.description}`)
+              .join(' | ') || 'see defects'
+          }`,
+        });
+
+        pendingCoderPrompt = buildCoderRetryUserMessage({
+          attempt: phase.attempt_history.length + 1,
+          defects: verdict.defects,
+          deterministicFailures: [],
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 4. FINAL INTEGRATION VERIFICATION
+    // ------------------------------------------------------------------
+    if (state.integration_verification.required) {
+      if (signal.aborted) return handleAbort();
+
+      while (true) {
+        emitTransition('INTEGRATION_VERIFYING');
+        const intOutputs = await runDeterministicChecks(
+          state.integration_verification.commands,
+          workspaceCwd,
+          signal,
+        );
+        if (signal.aborted || intOutputs.some((o) => o.aborted)) {
+          return handleAbort();
+        }
+
+        const fullDiff = await computePhaseDiff(
+          workspaceCwd,
+          runDir,
+          state.workspace.vcs_mode,
+          state.workspace.run_base_ref,
+        );
+
+        const verifierHigh = getBinding('verifier_high');
+        activeAgentRole = 'verifier';
+        setEdge(
+          { from: rootRole, to: 'verifier', label: 'integration audit', style: 'diff' },
+          { verifierTier: 'high' },
+        );
+        eventBus.emit({
+          type: 'node_status',
+          role: 'verifier',
+          status: 'active',
+          modelAlias: verifierHigh.modelRef.modelId,
+          detail: 'integration (HIGH)',
+        });
+
+        const intPrompt = buildVerifierUserMessage({
+          verificationScope: 'INTEGRATION',
+          state,
+          decisionsMarkdown: readDecisionsMarkdown(runDir),
+          diffStat: fullDiff.statSummary,
+          diffText: fullDiff.diffText,
+          diffTruncated: fullDiff.truncated,
+          excludedStatLines: fullDiff.excludedStatLines,
+          deterministicOutputs: intOutputs.map((o) => ({
+            command: o.command,
+            exitCode: o.exitCode,
+            stdout: o.stdout,
+            stderr: o.stderr,
+          })),
+        });
+
+        const intVer = await runStructuredJsonRole<VerifierOutput>({
+          role: 'verifier',
+          binding: verifierHigh,
+          config,
+          effort,
+          systemPrompt: VERIFIER_SYSTEM_PROMPT,
+          userPrompt: intPrompt,
+          registry: createVerifierRegistry(),
+          workspaceCwd,
+          fileState,
+          signal,
+          validator: validateVerifierOutput,
+          llmRunner,
+          maxSteps: 12,
+          idleTimeoutMs: 120_000,
+          onLog: (l) =>
+            eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
+          onUsage: (d) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: 'verifier',
+              status: 'active',
+              tokensDelta: d.tokens,
+              costDeltaUsd: d.costUsd,
+            }),
+        });
+
+        recordUsage('verifier_high', 'verifier', intVer.usage);
+        if (intVer.aborted) return handleAbort();
+
+        const reportRel = intVer.ok
+          ? writeJsonArtifact(
+              workspaceCwd,
+              runDir,
+              `integration_report_${state.integration_verification.retries + 1}`,
+              intVer.value,
+            )
+          : null;
+
+        const allDetOk = intOutputs.every((o) => o.passed);
+        if (intVer.ok && intVer.value.verdict === 'PASS' && allDetOk) {
+          state = saveRunState(runDir, {
+            ...state,
+            integration_verification: {
+              ...state.integration_verification,
+              status: 'passed',
+              last_report_path: reportRel,
+            },
+          });
+          eventBus.emit({
+            type: 'node_status',
+            role: 'verifier',
+            status: 'passed',
+            detail: 'INTEGRATION PASS',
+            logLine: '✓ Integration verification passed',
+          });
+          break;
+        }
+
+        const nextRetry = state.integration_verification.retries + 1;
+        if (nextRetry > state.integration_verification.max_retries) {
+          state = saveRunState(runDir, {
+            ...state,
+            integration_verification: {
+              ...state.integration_verification,
+              status: 'failed',
+              last_report_path: reportRel,
+            },
+          });
+          state = emitTransition('FAILED');
+          eventBus.emit({
+            type: 'run_finished',
+            fsmState: 'FAILED',
+            summary: 'Integration verification failed after max retries.',
+          });
+          return state;
+        }
+
+        state = saveRunState(runDir, {
+          ...state,
+          integration_verification: {
+            ...state.integration_verification,
+            status: 'running',
+            retries: nextRetry,
+            last_report_path: reportRel,
+          },
+        });
+
+        // Dispatch Coder once to fix integration wiring defects
+        const coderBinding = getBinding('coder');
+        const defects: VerifierDefect[] = intVer.ok ? intVer.value.defects : [];
+        const detFails = intOutputs
+          .filter((o) => !o.passed)
+          .map((o) => ({
+            command: o.command,
+            exitCode: o.exitCode,
+            output: `${o.stdout}\n${o.stderr}`,
+          }));
+
+        let intPassOver = false;
+        activeAgentRole = coderRole;
+        const fixRes = await runRoleSession({
+          role: 'coder',
+          binding: coderBinding,
+          config,
+          effort,
+          systemPrompt: CODER_SYSTEM_PROMPT,
+          userPrompt: buildCoderRetryUserMessage({
+            attempt: nextRetry,
+            defects,
+            deterministicFailures: detFails,
+          }),
+          registry: createCoderRegistry({
+            onPassOver: () => {
+              intPassOver = true;
+            },
+            onEscalateBlocker: () => {},
+          }),
+          workspaceCwd,
+          fileState,
+          signal,
+          llmRunner,
+          maxSteps: 14,
+          shouldStopAfterToolBatch: () => intPassOver,
+          onBeforeFileMutate,
+          onToolOutput: ({ output }) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: coderRole,
+              status: 'active',
+              outputText: output,
+            }),
+          onLog: (l) =>
+            eventBus.emit({ type: 'node_status', role: 'coder', status: 'active', logLine: l }),
+          onUsage: (d) =>
+            eventBus.emit({
+              type: 'node_status',
+              role: 'coder',
+              status: 'active',
+              tokensDelta: d.tokens,
+              costDeltaUsd: d.costUsd,
+            }),
+        });
+        recordUsage('coder', 'coder', fixRes.usage);
+        if (fixRes.aborted) return handleAbort();
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 5. COMPLETED
+    // ------------------------------------------------------------------
+    state = emitTransition('COMPLETED', { activePhaseId: null });
+    eventBus.emit({
+      type: 'run_finished',
+      fsmState: 'COMPLETED',
+      summary: `Completed ${state.phases.length} phase(s) cleanly.`,
+    });
+    return state;
+  } catch (err) {
+    if (signal.aborted) {
+      return handleAbort();
+    }
+    const failedRole: TreeNodeRole =
+      err instanceof RoleExecutionError
+        ? mapAgentRoleToTreeRole(err.role, state.mode)
+        : activeAgentRole;
+    const msg =
+      err instanceof RoleExecutionError
+        ? err.causeMessage
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    const isApiOrInterrupted =
+      err instanceof RoleExecutionError ||
+      err instanceof ProviderStreamError ||
+      isTransientUpstreamError(err);
+    if (isApiOrInterrupted && NON_TERMINAL_FSM_STATES.has(state.fsm_state)) {
+      const existingCp = loadContinuationCheckpoint(runDir);
+      saveContinuationCheckpoint(runDir, {
+        updatedAt: new Date().toISOString(),
+        activeRole: failedRole,
+        phaseId: existingCp?.phaseId ?? state.active_phase_id ?? null,
+        lastAction: `Interrupted (${failedRole}): ${msg.slice(0, 160)}`,
+        recentActions: existingCp?.recentActions ?? [],
+        ...(sessionId || existingCp?.sessionId
+          ? { sessionId: sessionId ?? existingCp?.sessionId }
+          : {}),
+      });
+      eventBus.emit({
+        type: 'run_finished',
+        fsmState: state.fsm_state,
+        interruptedRole: failedRole,
+        summary: msg,
+      });
+      throw new AgentInterruptedError({
+        runId: state.run_id,
+        mode: state.mode,
+        role: failedRole,
+        fsmState: state.fsm_state,
+        phaseId: state.active_phase_id ?? null,
+        causeMessage: msg,
+      });
+    }
+    state = emitTransition('FAILED');
+    eventBus.emit({
+      type: 'run_finished',
+      fsmState: 'FAILED',
+      interruptedRole: failedRole,
+      summary: msg,
+    });
+    throw err;
+  }
+
+  async function handleEscalation(escParams: {
+    reason: string;
+    affectedContracts: string[];
+    suggestedChange: string;
+    phase: PhaseState;
+  }): Promise<'replanned' | 'blocked' | 'aborted'> {
+    if (state.mode === 'plan') {
+      state = emitTransition('BLOCKED_NEEDS_USER');
+      eventBus.emit({
+        type: 'run_finished',
+        fsmState: 'BLOCKED_NEEDS_USER',
+        summary: escParams.reason,
+      });
+      return 'blocked';
+    }
+
+    const nextCycle = state.circuit_breaker.current_replan_cycles + 1;
+    if (nextCycle > state.circuit_breaker.max_replan_cycles) {
+      state = saveRunState(runDir, {
+        ...state,
+        circuit_breaker: {
+          ...state.circuit_breaker,
+          tripped: true,
+          trip_reason: `Exceeded max_replan_cycles (${state.circuit_breaker.max_replan_cycles}): ${escParams.reason}`,
+        },
+      });
+      state = emitTransition('BLOCKED_NEEDS_USER');
+      eventBus.emit({
+        type: 'run_finished',
+        fsmState: 'BLOCKED_NEEDS_USER',
+        summary: state.circuit_breaker.trip_reason!,
+      });
+      return 'blocked';
+    }
+
+    emitTransition('ESCALATED_TO_ORCHESTRATOR');
+    activeAgentRole = 'orchestrator';
+    eventBus.emit({
+      type: 'node_status',
+      role: 'orchestrator',
+      status: 'escalated',
+      detail: `replanning (${nextCycle}/${state.circuit_breaker.max_replan_cycles})`,
+      logLine: escParams.reason,
+    });
+
+    const orchBinding = getBinding('orchestrator');
+    let revisedPlan: OrchestratorPlanPayload | null = null;
+    const orchReg = createOrchestratorRegistry({
+      onDispatchExplorer: resolvedModels.explorer
+        ? async (q) => (await runExplorerPass(q, `explorer_esc_${nextCycle}`)).content
+        : undefined,
+      onDispatchResearcher: resolvedModels.researcher
+        ? async (t) => (await runResearcherPass(t, `researcher_esc_${nextCycle}`)).content
+        : undefined,
+      onSubmitPlan: (p) => {
+        revisedPlan = p;
+      },
+    });
+
+    const escPrompt = buildOrchestratorEscalationUserMessage({
+      state,
+      phase: escParams.phase,
+      reason: escParams.reason,
+      affectedContracts: escParams.affectedContracts,
+      suggestedChange: escParams.suggestedChange,
+      deviations: state.deviations,
+    });
+
+    const escSession = await runRoleSession({
+      role: 'orchestrator',
+      binding: orchBinding,
+      config,
+      effort,
+      systemPrompt: ORCHESTRATOR_SYSTEM_PROMPT,
+      userPrompt: escPrompt,
+      registry: orchReg,
+      workspaceCwd,
+      fileState,
+      signal,
+      llmRunner,
+      maxSteps: 10,
+      shouldStopAfterToolBatch: () => revisedPlan !== null,
+      onLog: (l) =>
+        eventBus.emit({
+          type: 'node_status',
+          role: 'orchestrator',
+          status: 'escalated',
+          logLine: l,
+        }),
+      onUsage: (d) =>
+        eventBus.emit({
+          type: 'node_status',
+          role: 'orchestrator',
+          status: 'escalated',
+          tokensDelta: d.tokens,
+          costDeltaUsd: d.costUsd,
+        }),
+    });
+    recordUsage('orchestrator', 'orchestrator', escSession.usage);
+    if (escSession.aborted) return 'aborted';
+
+    if (!revisedPlan) {
+      const parsed = extractJsonFromText(escSession.finalText);
+      if (parsed.ok) {
+        const checked = validateOrchestratorPlanPayload(parsed.value);
+        if (checked.ok) revisedPlan = checked.value;
+      }
+    }
+
+    if (!revisedPlan) {
+      state = emitTransition('BLOCKED_NEEDS_USER');
+      eventBus.emit({
+        type: 'run_finished',
+        fsmState: 'BLOCKED_NEEDS_USER',
+        summary: `Orchestrator could not produce a valid revised plan: ${escParams.reason}`,
+      });
+      return 'blocked';
+    }
+
+    const chosenRevisedPlan: OrchestratorPlanPayload = revisedPlan;
+
+    // Unlock affected contracts and record deviation in DECISIONS.md
+    for (const c of escParams.affectedContracts) {
+      unlockedContracts.add(normalizeRepoPath(c));
+    }
+    const deviation: DeviationRecord = {
+      id: `DEV-${state.deviations.length + 1}`,
+      timestamp: new Date().toISOString(),
+      phase_id: escParams.phase.phase_id,
+      reason: escParams.reason,
+      resolution: chosenRevisedPlan.rationale,
+    };
+    appendDecisionLog(runDir, deviation);
+
+    treeDigest = generateWorkspaceTreeDigest(workspaceCwd, runDir).digest;
+    const rebuiltPhases = buildPhasesFromPlan(chosenRevisedPlan, state.mode, state.phases);
+    warmCoderSessions.clear();
+    for (const ph of rebuiltPhases) {
+      if (ph.status !== 'verified') {
+        clearCoderSessionMessages(runDir, ph.phase_id);
+      }
+    }
+
+    latestPlanPayload = chosenRevisedPlan;
+    state = saveRunState(runDir, {
+      ...state,
+      circuit_breaker: {
+        ...state.circuit_breaker,
+        current_replan_cycles: nextCycle,
+        tripped: false,
+        trip_reason: null,
+      },
+      workspace: {
+        ...state.workspace,
+        locked_contract_paths: chosenRevisedPlan.locked_contract_paths.map(normalizeRepoPath),
+      },
+      plan: {
+        ...state.plan,
+        version: state.plan.version + 1,
+      },
+      phases: rebuiltPhases,
+      deviations: [...state.deviations, deviation],
+    });
+    writePlanMarkdown(runDir, state, chosenRevisedPlan);
+
+    eventBus.emit({
+      type: 'node_status',
+      role: 'orchestrator',
+      status: 'active',
+      detail: `replanned v${state.plan.version}`,
+      logLine: `Recorded ${deviation.id} in DECISIONS.md`,
+    });
+
+    return 'replanned';
+  }
+}
+
+/**
+ * Formats a formal, self-contained summary of an `/orchestrator` or `/plan` run
+ * suitable for posting directly into the main chat view upon completion or stop.
+ */
+export function buildFinalRunReport(state: AgentRunState, changedFiles: string[]): string {
+  const statusHeading =
+    state.fsm_state === 'COMPLETED'
+      ? 'Completed'
+      : state.fsm_state === 'ABORTED'
+        ? 'Paused / Interrupted'
+        : state.fsm_state === 'BLOCKED_NEEDS_USER'
+          ? 'Blocked — Needs Input'
+          : state.fsm_state;
+
+  const verifiedCount = state.phases.filter((p) => p.status === 'verified').length;
+  const allFiles = Array.from(
+    new Set([
+      ...changedFiles,
+      ...state.phases.flatMap((p) =>
+        p.attempt_history.flatMap((a) => a.changed_files ?? []),
+      ),
+    ]),
+  ).sort();
+
+  const lines: string[] = [
+    `## /${state.mode} ${statusHeading} (\`${state.fsm_state}\`)`,
+    '',
+    `**Goal:** ${state.user_goal.trim()}`,
+    `**Run ID:** \`${state.run_id}\` · **Tier:** \`${state.sizing_tier}\` · **Strategy:** \`${state.execution_strategy}\` · **Cost:** $${state.telemetry.total_cost_usd.toFixed(4)}`,
+  ];
+
+  if (state.phases.length > 0) {
+    lines.push('', `### Phases (${verifiedCount}/${state.phases.length} verified)`);
+    for (const p of state.phases) {
+      const glyph =
+        p.status === 'verified'
+          ? '✓'
+          : p.status === 'blocked' || p.status === 'escalated'
+            ? '✕'
+            : p.status === 'in_progress' || p.status === 'verifying'
+              ? '●'
+              : '○';
+      const lastAttempt =
+        p.attempt_history.length > 0
+          ? p.attempt_history[p.attempt_history.length - 1]
+          : null;
+      const attemptNote = lastAttempt
+        ? ` · ${p.attempt_history.length} attempt(s), deterministic: ${lastAttempt.deterministic_passed ? 'PASS' : 'FAIL'}, verifier: \`${lastAttempt.verifier_verdict}\``
+        : '';
+      lines.push(`- ${glyph} **${p.phase_id}** — ${p.title} (\`${p.status}\`${attemptNote})`);
+      if (lastAttempt?.summary) {
+        lines.push(`  ${lastAttempt.summary}`);
+      }
+    }
+  }
+
+  if (allFiles.length > 0) {
+    const shown = allFiles.slice(0, 30);
+    lines.push('', `### Modified Files (${allFiles.length})`);
+    for (const f of shown) {
+      lines.push(`- \`${f}\``);
+    }
+    if (allFiles.length > shown.length) {
+      lines.push(`- *… and ${allFiles.length - shown.length} more file(s)*`);
+    }
+  }
+
+  if (state.integration_verification.required) {
+    lines.push(
+      '',
+      `### Integration Verification`,
+      `- Status: \`${state.integration_verification.status}\` (retries: ${state.integration_verification.retries}/${state.integration_verification.max_retries})`,
+    );
+    if (state.integration_verification.commands.length > 0) {
+      lines.push(
+        `- Commands: ${state.integration_verification.commands.map((c) => `\`${c}\``).join(', ')}`,
+      );
+    }
+  }
+
+  if (state.deviations.length > 0) {
+    lines.push('', `### Deviations (${state.deviations.length})`);
+    for (const dev of state.deviations) {
+      lines.push(
+        `- **${dev.id}**${dev.phase_id ? ` (${dev.phase_id})` : ''}: ${dev.reason} → ${dev.resolution}`,
+      );
+    }
+  }
+
+  if (state.circuit_breaker.tripped && state.circuit_breaker.trip_reason) {
+    lines.push('', `**Circuit Breaker:** ${state.circuit_breaker.trip_reason}`);
+  }
+
+  const activeRoles = Object.entries(state.telemetry.by_role).filter(([, t]) => t.calls > 0);
+  if (activeRoles.length > 0) {
+    lines.push('', '### Role Usage');
+    for (const [role, t] of activeRoles) {
+      const totalTokens = t.input_tokens + t.output_tokens;
+      lines.push(
+        `- \`${role}\`: ${t.calls} call(s), ${totalTokens.toLocaleString('en-US')} tokens, ${(t.latency_ms / 1000).toFixed(1)}s`,
+      );
+    }
+  }
+
+  lines.push('', '### Artifacts', `- State manifest: \`.agent/runs/${state.run_id}/state.json\``);
+  if (state.plan.plan_md_path) {
+    lines.push(`- Plan: \`.agent/runs/${state.run_id}/PLAN.md\``);
+  }
+  if (state.deviations.length > 0) {
+    lines.push(`- Decisions: \`.agent/runs/${state.run_id}/DECISIONS.md\``);
+  }
+
+  return lines.join('\n');
+}

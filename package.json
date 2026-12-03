@@ -1,0 +1,28 @@
+{
+  "name": "orthogonalis",
+  "version": "0.1.0",
+  "description": "Orthogonalis CLI coding agent TUI",
+  "type": "module",
+  "bin": {
+    "ortho": "./dist/index.js",
+    "orthogonalis": "./dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.tsx",
+    "start": "node dist/index.js",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "ink": "^5.1.0",
+    "pngjs": "^7.0.0",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pngjs": "^6.0.5",
+    "@types/react": "^18.3.12",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,1181 @@
+import { execFile, spawn } from 'node:child_process';
+import { type LlmRunner, partitionToolCalls, type PreparedCall } from '../agent.js';
+import type { OrthogonalisConfig } from '../config.js';
+import type { EffortLevel } from '../effort.js';
+import {
+  type LlmMessage,
+  type LlmToolCall,
+  ProviderStreamError,
+  streamChatCompletion,
+} from '../llm.js';
+import { resolveModelPricing } from '../pricing.js';
+import { FileStateCache } from '../tools/fileState.js';
+import { repairAndValidateToolCall } from '../tools/inputRepair.js';
+import { finalizeToolOutput } from '../tools/output.js';
+import { ToolRegistry } from '../tools/registry.js';
+import {
+  isToolConcurrencySafe,
+  type ToolDefinition,
+  type ToolExecutionContext,
+  type ToolExecutionResult,
+} from '../tools/types.js';
+import {
+  editTool,
+  globTool,
+  grepTool,
+  lspTool,
+  patchTool,
+  readTool,
+  shellTool,
+  taskOutputTool,
+  taskStopTool,
+  webfetchTool,
+  websearchTool,
+  writeTool,
+} from '../tools/builtin/index.js';
+import { calculateTurnCostUsd } from '../usage.js';
+import type { ResolvedModelBinding } from './configGate.js';
+import {
+  type CoderPassOverPayload,
+  type EscalateBlockerPayload,
+  type OrchestratorPlanPayload,
+  validateCoderPassOverPayload,
+  validateEscalateBlockerPayload,
+  validateOrchestratorPlanPayload,
+  type ValidationResult,
+} from './schema.js';
+
+export type AgentRoleName =
+  | 'orchestrator'
+  | 'planner'
+  | 'explorer'
+  | 'researcher'
+  | 'plan_reviewer'
+  | 'coder'
+  | 'executor'
+  | 'verifier';
+
+/** Error carrying the exact agent role that stopped so callers can pause and resume it deterministically. */
+export class RoleExecutionError extends Error {
+  readonly role: AgentRoleName;
+  readonly retryable: boolean;
+  readonly causeMessage: string;
+
+  constructor(role: AgentRoleName, causeMessage: string, retryable: boolean) {
+    super(causeMessage);
+    this.name = 'RoleExecutionError';
+    this.role = role;
+    this.retryable = retryable;
+    this.causeMessage = causeMessage;
+  }
+}
+
+export function isRetryableRoleError(err: unknown): boolean {
+  if (err instanceof ProviderStreamError && err.retryable) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /upstream_error|overloaded_error|rate[_\s-]*limit|too many requests|server_error|internal_error|service_unavailable|temporarily unavailable|try again|timed?\s*out|econnreset|etimedout|fetch failed|socket|terminated|bad gateway|gateway timeout|finish_reason=error|finishReason=ERROR|\b(429|500|502|503|504|529)\b/i.test(
+    msg,
+  );
+}
+
+export interface DeterministicCommandOutput {
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  passed: boolean;
+  aborted: boolean;
+}
+
+function killProcessTree(pid: number): void {
+  if (!Number.isFinite(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {
+        // ignore cleanup errors
+      });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function runDeterministicChecks(
+  commands: string[],
+  workspaceCwd: string,
+  signal: AbortSignal,
+  timeoutMs = 120_000,
+): Promise<DeterministicCommandOutput[]> {
+  const results: DeterministicCommandOutput[] = [];
+
+  for (const rawCmd of commands) {
+    const command = rawCmd.trim();
+    if (!command) continue;
+    if (signal.aborted) {
+      results.push({
+        command,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Aborted before check ran',
+        durationMs: 0,
+        passed: false,
+        aborted: true,
+      });
+      break;
+    }
+
+    const start = Date.now();
+    const out = await new Promise<DeterministicCommandOutput>((resolve) => {
+      const shellExe = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh';
+      const shellArgs =
+        process.platform === 'win32'
+          ? ['-NoProfile', '-NonInteractive', '-Command', command]
+          : ['-c', command];
+
+      const child = spawn(shellExe, shellArgs, {
+        cwd: workspaceCwd,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let aborted = false;
+
+      const finish = (exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve({
+          command,
+          exitCode,
+          stdout: stdout.slice(0, 64_000),
+          stderr: stderr.slice(0, 64_000),
+          durationMs: Date.now() - start,
+          passed: !aborted && exitCode === 0,
+          aborted,
+        });
+      };
+
+      const onAbort = () => {
+        aborted = true;
+        if (child.pid) killProcessTree(child.pid);
+        finish(130);
+      };
+
+      const timer = setTimeout(() => {
+        stderr += `\n[Timed out after ${timeoutMs}ms]`;
+        if (child.pid) killProcessTree(child.pid);
+        finish(124);
+      }, timeoutMs);
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < 64_000) stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderr.length < 64_000) stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        stderr += `\n${err.message}`;
+        finish(1);
+      });
+      child.on('close', (code) => {
+        finish(code ?? 1);
+      });
+    });
+
+    results.push(out);
+    if (out.aborted) break;
+  }
+
+  return results;
+}
+
+/** Explorer: strictly read-only codebase inspection tools. */
+export function createExplorerRegistry(): ToolRegistry {
+  return new ToolRegistry()
+    .register(readTool)
+    .register(globTool)
+    .register(grepTool)
+    .register(lspTool);
+}
+
+/** Researcher: read-only workspace inspection + external web lookup tools. */
+export function createResearcherRegistry(): ToolRegistry {
+  return new ToolRegistry()
+    .register(webfetchTool)
+    .register(websearchTool)
+    .register(readTool)
+    .register(globTool)
+    .register(grepTool);
+}
+
+/** Verifier: strictly read-only inspection tools (no write, no shell). */
+export function createVerifierRegistry(): ToolRegistry {
+  return new ToolRegistry()
+    .register(readTool)
+    .register(globTool)
+    .register(grepTool)
+    .register(lspTool);
+}
+
+/** Plan Reviewer: zero file-edit/shell tools (pure fresh-context reasoning). */
+export function createPlanReviewerRegistry(): ToolRegistry {
+  return new ToolRegistry();
+}
+
+/** Orchestrator / Planner: read-only spot-check + delegation + submit_plan (NO write tools). */
+export function createOrchestratorRegistry(handlers: {
+  onDispatchExplorer?: (query: string) => Promise<string>;
+  onDispatchResearcher?: (topic: string) => Promise<string>;
+  onSubmitPlan: (plan: OrchestratorPlanPayload) => void;
+}): ToolRegistry {
+  const reg = new ToolRegistry()
+    .register(readTool)
+    .register(globTool)
+    .register(grepTool)
+    .register(lspTool);
+
+  if (handlers.onDispatchExplorer) {
+    const dispatchExplorer: ToolDefinition = {
+      name: 'dispatch_explorer',
+      description: 'Delegate targeted codebase discovery to the read-only Explorer agent.',
+      activityKind: 'search',
+      isReadOnly: () => true,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['query'],
+        properties: {
+          query: { type: 'string', description: 'Specific architectural/file question to answer.' },
+        },
+      },
+      execute: async (input) => {
+        const query = String(input.query ?? '').trim();
+        const report = await handlers.onDispatchExplorer!(query);
+        return {
+          output: report,
+          activityTitle: 'Codebase discovery completed',
+        };
+      },
+    };
+    reg.register(dispatchExplorer);
+  }
+
+  if (handlers.onDispatchResearcher) {
+    const dispatchResearcher: ToolDefinition = {
+      name: 'dispatch_researcher',
+      description: 'Delegate package/API verification to the Researcher agent.',
+      activityKind: 'search',
+      isReadOnly: () => true,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['topic'],
+        properties: {
+          topic: { type: 'string', description: 'Libraries, versions, or APIs to verify.' },
+        },
+      },
+      execute: async (input) => {
+        const topic = String(input.topic ?? '').trim();
+        const report = await handlers.onDispatchResearcher!(topic);
+        return {
+          output: report,
+          activityTitle: 'Dependency & API research completed',
+        };
+      },
+    };
+    reg.register(dispatchResearcher);
+  }
+
+  const submitPlan: ToolDefinition = {
+    name: 'submit_plan',
+    description: 'Submit the validated OrchestratorPlanPayload JSON for review/execution.',
+    activityKind: 'thinking',
+    isReadOnly: () => true,
+    inputSchema: {
+      type: 'object',
+      required: [
+        'sizing_tier',
+        'execution_strategy',
+        'rationale',
+        'locked_contract_paths',
+        'phases',
+        'integration_checks',
+        'open_assumptions',
+      ],
+      properties: {
+        sizing_tier: { type: 'string', enum: ['small', 'medium', 'large'] },
+        execution_strategy: { type: 'string', enum: ['per_phase', 'per_plan'] },
+        rationale: { type: 'string' },
+        locked_contract_paths: { type: 'array', items: { type: 'string' } },
+        phases: { type: 'array', items: { type: 'object' } },
+        integration_checks: { type: 'array', items: { type: 'string' } },
+        open_assumptions: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    execute: async (input) => {
+      const check = validateOrchestratorPlanPayload(input);
+      if (!check.ok) {
+        return {
+          output: `Invalid plan payload: ${check.errors.join('; ')}`,
+          isError: true,
+          activityTitle: 'Execution plan validation failed',
+        };
+      }
+      handlers.onSubmitPlan(check.value);
+      return {
+        output: 'Plan accepted by harness.',
+        activityTitle: `Submitted ${check.value.phases.length}-phase plan (${check.value.sizing_tier})`,
+      };
+    },
+  };
+
+  reg.register(submitPlan);
+  return reg;
+}
+
+/** Coder / Executor: full read/write/shell tools + pass_over + escalate_blocker. */
+export function createCoderRegistry(handlers: {
+  onPassOver: (payload: CoderPassOverPayload) => void;
+  onEscalateBlocker: (payload: EscalateBlockerPayload) => void;
+}): ToolRegistry {
+  const passOverTool: ToolDefinition = {
+    name: 'pass_over',
+    description:
+      'Hand off completed phase to the independent Verifier after all deterministic checks pass.',
+    activityKind: 'thinking',
+    isReadOnly: () => false,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['implemented_criteria', 'commands_run', 'notes_for_verifier'],
+      properties: {
+        implemented_criteria: { type: 'object' },
+        commands_run: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              command: { type: 'string' },
+              exit_code: { type: 'number' },
+            },
+          },
+        },
+        notes_for_verifier: { type: 'string' },
+      },
+    },
+    execute: async (input) => {
+      const check = validateCoderPassOverPayload(input);
+      if (!check.ok) {
+        return {
+          output: `Invalid handoff payload: ${check.errors.join('; ')}`,
+          isError: true,
+          activityTitle: 'Phase handoff validation failed',
+        };
+      }
+      handlers.onPassOver(check.value);
+      return {
+        output: 'Handed off to independent Verifier.',
+        activityTitle: 'Handed off phase to Verifier',
+      };
+    },
+  };
+
+  const escalateBlockerTool: ToolDefinition = {
+    name: 'escalate_blocker',
+    description:
+      'Escalate immediately to Orchestrator if a locked contract, upstream assumption, or dependency is broken.',
+    activityKind: 'thinking',
+    isReadOnly: () => false,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reason', 'affected_contracts', 'suggested_change'],
+      properties: {
+        reason: { type: 'string' },
+        affected_contracts: { type: 'array', items: { type: 'string' } },
+        suggested_change: { type: 'string' },
+      },
+    },
+    execute: async (input) => {
+      const check = validateEscalateBlockerPayload(input);
+      if (!check.ok) {
+        return {
+          output: `Invalid escalation payload: ${check.errors.join('; ')}`,
+          isError: true,
+          activityTitle: 'Blocker escalation validation failed',
+        };
+      }
+      handlers.onEscalateBlocker(check.value);
+      return {
+        output: 'Blocker escalated to Orchestrator.',
+        activityTitle: 'Escalated blocker to Orchestrator',
+      };
+    },
+  };
+
+  return new ToolRegistry()
+    .register(readTool)
+    .register(editTool)
+    .register(writeTool)
+    .register(patchTool)
+    .register(globTool)
+    .register(grepTool)
+    .register(lspTool)
+    .register(shellTool)
+    .register(taskOutputTool)
+    .register(taskStopTool)
+    .register(passOverTool)
+    .register(escalateBlockerTool);
+}
+
+/**
+ * Extract JSON from raw model text (handling optional ```json fences or surrounding prose).
+ */
+export function extractJsonFromText(raw: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Empty response when JSON was expected.' };
+  }
+
+  const tryParse = (candidate: string): { ok: true; value: unknown } | null => {
+    try {
+      return { ok: true, value: JSON.parse(candidate) };
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    const fenced = tryParse(fenceMatch[1].trim());
+    if (fenced) return fenced;
+  }
+
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParse(trimmed.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  return { ok: false, error: 'Response did not contain valid JSON.' };
+}
+
+export interface RoleSessionUsage {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  latencyMs: number;
+  costUsd: number;
+  totalTokens: number;
+}
+
+const FORMAL_TOOL_LABELS: Record<string, string> = {
+  read: 'Read file',
+  write: 'Write file',
+  edit: 'Edit file',
+  patch: 'Apply patch',
+  glob: 'Find files',
+  grep: 'Search files',
+  lsp: 'LSP lookup',
+  shell: 'Run shell command',
+  task_output: 'Check background task',
+  task_stop: 'Stop background task',
+  webfetch: 'Fetch web page',
+  websearch: 'Web search',
+  dispatch_explorer: 'Delegate codebase discovery',
+  dispatch_researcher: 'Delegate dependency research',
+  submit_plan: 'Submit execution plan',
+  pass_over: 'Hand off phase to Verifier',
+  escalate_blocker: 'Escalate blocker to Orchestrator',
+};
+
+export function formatFormalToolName(toolName: string): string {
+  const mapped = FORMAL_TOOL_LABELS[toolName];
+  if (mapped) return mapped;
+  const words = toolName.replace(/[_-]+/g, ' ').trim();
+  if (!words) return 'Tool operation';
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function normalizeInline(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw : raw === undefined || raw === null ? '' : String(raw);
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Format a tool invocation into a clean, formal human-readable label matching
+ * `ActivityBlock` conventions—never exposing raw file contents, timeout flags, JSON blobs, or cut-off names.
+ */
+export function formatFormalToolStart(
+  toolName: string,
+  input: Record<string, unknown>,
+  _tool?: ToolDefinition,
+): string {
+  const pathArg = normalizeInline(input.path ?? input.file_path ?? input.target ?? '');
+  switch (toolName) {
+    case 'read': {
+      const start = typeof input.start_line === 'number' ? input.start_line : undefined;
+      const end = typeof input.end_line === 'number' ? input.end_line : undefined;
+      const range =
+        start !== undefined && end !== undefined
+          ? ` (lines ${start}-${end})`
+          : start !== undefined
+            ? ` (from line ${start})`
+            : '';
+      return `◇ Read ${pathArg || 'workspace'}${range}`;
+    }
+    case 'write':
+      return `◈ Write ${pathArg || 'file'}`;
+    case 'edit':
+      return `◈ Edit ${pathArg || 'file'}`;
+    case 'patch':
+      return `◈ Apply patch`;
+    case 'glob':
+      return `◎ Find files ${normalizeInline(input.pattern ?? '*')}`;
+    case 'grep': {
+      const pat = normalizeInline(input.pattern ?? input.query ?? '');
+      const scope = pathArg ? ` in ${pathArg}` : '';
+      return `◎ Search "${pat}"${scope}`;
+    }
+    case 'lsp':
+      return `❖ LSP ${normalizeInline(input.operation ?? 'lookup')}${pathArg ? ` ${pathArg}` : ''}`;
+    case 'shell':
+      return `▸ Run ${normalizeInline(input.command ?? '')}`;
+    case 'task_output':
+      return `▸ Check background task ${normalizeInline(input.task_id ?? '')}`;
+    case 'task_stop':
+      return `▸ Stop background task ${normalizeInline(input.task_id ?? '')}`;
+    case 'webfetch':
+      return `◎ Fetch ${normalizeInline(input.url ?? '')}`;
+    case 'websearch':
+      return `◎ Web search "${normalizeInline(input.query ?? '')}"`;
+    case 'dispatch_explorer':
+      return `◎ Delegate codebase discovery`;
+    case 'dispatch_researcher':
+      return `◎ Delegate dependency research`;
+    case 'submit_plan':
+      return `▸ Submit execution plan`;
+    case 'pass_over':
+      return `▸ Hand off phase to Verifier`;
+    case 'escalate_blocker':
+      return `▲ Escalate blocker to Orchestrator`;
+    default:
+      return `▸ ${formatFormalToolName(toolName)}`;
+  }
+}
+
+export function formatFormalToolResult(
+  toolName: string,
+  raw: ToolExecutionResult,
+): string {
+  const title = raw.activityTitle?.trim() || formatFormalToolName(toolName);
+  const stats = raw.diffStats
+    ? ` (+${raw.diffStats.added}/-${raw.diffStats.removed})`
+    : '';
+  return `${raw.isError ? '✕' : '✓'} ${title}${stats}`;
+}
+
+/**
+ * Formats expanded tool output lines for Coder/Executor inspection (toggled with Ctrl+O).
+ */
+export function formatCoderToolOutputPreview(
+  toolName: string,
+  input: Record<string, unknown>,
+  rawOutput: string,
+): string {
+  const trimmed = rawOutput.trim();
+  if (toolName === 'write' && typeof input.content === 'string' && input.content.trim()) {
+    const contentLines = input.content.replace(/\r\n/g, '\n').split('\n');
+    const previewLines = contentLines.slice(0, 16);
+    if (contentLines.length > 16) {
+      previewLines.push(`… (+${contentLines.length - 16} more lines)`);
+    }
+    return trimmed ? `${trimmed}\n${previewLines.join('\n')}` : previewLines.join('\n');
+  }
+  if ((toolName === 'edit' || toolName === 'patch') && !trimmed.includes('\n')) {
+    const snippet =
+      typeof input.new_string === 'string'
+        ? input.new_string
+        : typeof input.patch === 'string'
+          ? input.patch
+          : '';
+    if (snippet.trim()) {
+      const snipLines = snippet.replace(/\r\n/g, '\n').split('\n').slice(0, 12);
+      return trimmed ? `${trimmed}\n${snipLines.join('\n')}` : snipLines.join('\n');
+    }
+  }
+  return trimmed;
+}
+
+export interface RunRoleSessionParams {
+  role: AgentRoleName;
+  binding: ResolvedModelBinding;
+  config: OrthogonalisConfig;
+  effort: EffortLevel;
+  systemPrompt: string;
+  userPrompt: string;
+  /**
+   * Optional mutable conversation array for warm KV-cache reuse (Coder/Executor ONLY).
+   * Fresh-context roles (`plan_reviewer`, `verifier`, `explorer`, `researcher`) omit this.
+   */
+  warmMessages?: LlmMessage[];
+  registry: ToolRegistry;
+  workspaceCwd: string;
+  fileState: FileStateCache;
+  signal: AbortSignal;
+  llmRunner?: LlmRunner;
+  maxSteps?: number;
+  idleTimeoutMs?: number;
+  suppressRawTextStream?: boolean;
+  shouldStopAfterToolBatch?: () => boolean;
+  onStepCheckpoint?: (summary: string) => void;
+  onMessagesUpdated?: (messages: LlmMessage[]) => void;
+  onToolOutput?: (info: { toolName: string; summary: string; output: string }) => void;
+  onBeforeFileMutate?: (absPath: string) => Promise<void>;
+  onLog?: (line: string) => void;
+  onUsage?: (delta: { tokens: number; costUsd: number }) => void;
+}
+
+export interface RunRoleSessionResult {
+  finalText: string;
+  aborted: boolean;
+  stepsExecuted: number;
+  usage: RoleSessionUsage;
+  messages: LlmMessage[];
+}
+
+export async function runRoleSession(params: RunRoleSessionParams): Promise<RunRoleSessionResult> {
+  const {
+    binding,
+    config,
+    effort,
+    systemPrompt,
+    userPrompt,
+    warmMessages,
+    registry,
+    workspaceCwd,
+    fileState,
+    signal,
+    maxSteps = 20,
+    idleTimeoutMs = 90_000,
+    suppressRawTextStream = false,
+    shouldStopAfterToolBatch,
+    onStepCheckpoint,
+    onMessagesUpdated,
+    onToolOutput,
+    onBeforeFileMutate,
+    onLog,
+    onUsage,
+  } = params;
+
+  const llmRunner = params.llmRunner ?? streamChatCompletion;
+  const resolvedPricing = resolveModelPricing({
+    config,
+    provider: binding.provider,
+    modelId: binding.modelRef.modelId,
+    modelKey: binding.modelRef.key,
+  });
+
+  // Warm sessions append userPrompt to existing history (preserving system prefix & KV cache);
+  // fresh sessions ALWAYS start with an isolated [system, user] array.
+  const messages: LlmMessage[] = warmMessages ?? [{ role: 'system', content: systemPrompt }];
+  if (messages.length === 0) {
+    messages.push({ role: 'system', content: systemPrompt });
+  }
+  messages.push({ role: 'user', content: userPrompt });
+
+  const usageAcc: RoleSessionUsage = {
+    calls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    latencyMs: 0,
+    costUsd: 0,
+    totalTokens: 0,
+  };
+
+  const toolCtx: ToolExecutionContext = {
+    workspaceCwd,
+    isSshWorkspace: false,
+    sessionId: `orch_${Date.now()}`,
+    mode: 'CODE',
+    signal,
+    fileState,
+    registry,
+    onBeforeFileMutate,
+  };
+
+  let finalText = '';
+  let aborted = false;
+  let stepsExecuted = 0;
+
+  for (let step = 0; step < maxSteps; step++) {
+    if (signal.aborted) {
+      aborted = true;
+      break;
+    }
+
+    const toolDefs = registry.listAll().map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema,
+    }));
+
+    const callStart = Date.now();
+    let thinkBuf = '';
+    let textBuf = '';
+    let announcedCompiling = false;
+    const flushLines = (kind: 'thought' | 'output', rawBuf: string): string => {
+      const parts = rawBuf.split(/\r?\n/);
+      const complete = parts.slice(0, -1);
+      for (const line of complete) {
+        const clean = line.trim();
+        if (clean) {
+          onLog?.(`${kind === 'thought' ? '◌ Thought:' : '◌'} ${clean}`);
+        }
+      }
+      return parts[parts.length - 1] ?? '';
+    };
+
+    const maxIdleRetries = 2;
+    let res!: Awaited<ReturnType<LlmRunner>>;
+    for (let attempt = 0; attempt <= maxIdleRetries; attempt++) {
+      if (signal.aborted) {
+        aborted = true;
+        break;
+      }
+
+      const attemptController = new AbortController();
+      let timedOutByWatchdog = false;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (idleTimeoutMs > 0) {
+          idleTimer = setTimeout(() => {
+            timedOutByWatchdog = true;
+            attemptController.abort();
+          }, idleTimeoutMs);
+        }
+      };
+      const onParentAbort = () => attemptController.abort();
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      resetIdleTimer();
+
+      try {
+        res = await llmRunner({
+          provider: binding.provider,
+          modelId: binding.modelRef.modelId,
+          messages,
+          effort,
+          tools: toolDefs,
+          signal: attemptController.signal,
+          ...(!params.llmRunner
+            ? { maxRetries: 4, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000 }
+            : {}),
+          onToolCallStart: () => {
+            resetIdleTimer();
+          },
+          onRetry: (info) => {
+            onLog?.(
+              `◌ API error (${normalizeInline(info.error)}) — retrying (${info.attempt}/${info.maxRetries}) in ${(info.waitMs / 1000).toFixed(1)}s…`,
+            );
+          },
+          onThinkingDelta: (delta) => {
+            resetIdleTimer();
+            thinkBuf += delta;
+            if (thinkBuf.includes('\n')) {
+              thinkBuf = flushLines('thought', thinkBuf);
+            }
+          },
+          onTextDelta: (delta) => {
+            resetIdleTimer();
+            if (suppressRawTextStream) {
+              if (!announcedCompiling && delta.trim().length > 0) {
+                announcedCompiling = true;
+                onLog?.('◌ Compiling structured report…');
+              }
+              return;
+            }
+            textBuf += delta;
+            if (textBuf.includes('\n')) {
+              textBuf = flushLines('output', textBuf);
+            }
+          },
+        });
+        break;
+      } catch (err) {
+        if (signal.aborted) {
+          aborted = true;
+          break;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const retryable = isRetryableRoleError(err);
+        if (timedOutByWatchdog && attempt < maxIdleRetries) {
+          thinkBuf = '';
+          textBuf = '';
+          announcedCompiling = false;
+          onLog?.(`◌ Connection stalled after ${Math.round(idleTimeoutMs / 1000)}s — retrying request (${attempt + 1}/${maxIdleRetries})…`);
+          continue;
+        }
+        if (retryable && attempt < maxIdleRetries) {
+          thinkBuf = '';
+          textBuf = '';
+          announcedCompiling = false;
+          const waitMs = params.llmRunner ? 20 : 1500 * (attempt + 1);
+          onLog?.(`◌ API error (${normalizeInline(errMsg)}) — retrying (${attempt + 1}/${maxIdleRetries})…`);
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(() => {
+              signal.removeEventListener('abort', onStop);
+              resolve();
+            }, waitMs);
+            const onStop = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            signal.addEventListener('abort', onStop, { once: true });
+          });
+          if (signal.aborted) {
+            aborted = true;
+            break;
+          }
+          continue;
+        }
+        onLog?.(`✕ API error: ${normalizeInline(errMsg)}`);
+        const lastMsg = messages[messages.length - 1];
+        if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.toolCalls?.length) {
+          onMessagesUpdated?.(messages);
+        }
+        throw new RoleExecutionError(params.role, errMsg, retryable);
+      } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (aborted) break;
+
+    if (thinkBuf.trim()) {
+      onLog?.(`◌ Thought: ${normalizeInline(thinkBuf)}`);
+    } else if (res.thinking && !thinkBuf) {
+      onLog?.(`◌ Thought: ${normalizeInline(res.thinking)}`);
+    }
+    if (!suppressRawTextStream && textBuf.trim()) {
+      onLog?.(`◌ ${normalizeInline(textBuf)}`);
+    }
+    const latency = Date.now() - callStart;
+
+    stepsExecuted++;
+    usageAcc.calls += 1;
+    usageAcc.inputTokens += res.usage.inputTokens;
+    usageAcc.outputTokens += res.usage.outputTokens + res.usage.reasoningTokens;
+    usageAcc.cachedInputTokens += res.usage.cacheReadTokens;
+    usageAcc.latencyMs += latency;
+    const stepTokens =
+      res.usage.inputTokens +
+      res.usage.cacheReadTokens +
+      res.usage.cacheWriteTokens +
+      res.usage.outputTokens +
+      res.usage.reasoningTokens;
+    const stepCost = calculateTurnCostUsd(res.usage, resolvedPricing).costUsd ?? 0;
+    usageAcc.totalTokens += stepTokens;
+    usageAcc.costUsd += stepCost;
+    onUsage?.({ tokens: stepTokens, costUsd: stepCost });
+
+    finalText = res.text;
+    if (signal.aborted) {
+      aborted = true;
+      break;
+    }
+
+    if (res.toolCalls.length === 0) {
+      messages.push({ role: 'assistant', content: res.text });
+      break;
+    }
+
+    messages.push({
+      role: 'assistant',
+      content: res.text || '',
+      ...(res.thinking ? { thinking: res.thinking } : {}),
+      toolCalls: res.toolCalls,
+    });
+
+    const prepared: PreparedCall[] = res.toolCalls.map((call) => {
+      const rep = repairAndValidateToolCall(call, registry);
+      if (!rep.ok) {
+        return { call, validationError: rep.error, isConcurrencySafe: true };
+      }
+      const semErr = rep.tool.validateInput?.(rep.input, toolCtx) ?? null;
+      if (semErr) {
+        return {
+          call,
+          tool: rep.tool,
+          input: rep.input,
+          validationError: semErr,
+          isConcurrencySafe: true,
+        };
+      }
+      return {
+        call,
+        tool: rep.tool,
+        input: rep.input,
+        isConcurrencySafe: isToolConcurrencySafe(rep.tool, rep.input),
+      };
+    });
+
+    const batches = partitionToolCalls(prepared);
+    const resultsByCallId = new Map<string, Extract<LlmMessage, { role: 'tool' }>>();
+
+    const execItem = async (item: PreparedCall): Promise<void> => {
+      const { call, tool, input, validationError } = item;
+      if (signal.aborted) {
+        aborted = true;
+        resultsByCallId.set(call.id, {
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: '[Aborted by user]',
+          isError: true,
+        });
+        return;
+      }
+      if (validationError || !tool || !input) {
+        resultsByCallId.set(call.id, {
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: validationError ?? 'Invalid tool arguments.',
+          isError: true,
+        });
+        return;
+      }
+
+      const startLabel = formatFormalToolStart(tool.name, input, tool);
+      onLog?.(startLabel);
+      try {
+        const raw = await tool.execute(input, toolCtx);
+        const finalized = raw.skipOutputTruncation
+          ? { content: raw.output }
+          : finalizeToolOutput({
+              toolName: tool.name,
+              callId: call.id,
+              sessionId: toolCtx.sessionId,
+              output: raw.output,
+              maxChars: tool.maxResultChars,
+              mode: tool.truncationMode,
+            });
+        const resultLabel = formatFormalToolResult(tool.name, raw);
+        onLog?.(resultLabel);
+        if (onToolOutput) {
+          const preview = formatCoderToolOutputPreview(tool.name, input, finalized.content);
+          if (preview) {
+            onToolOutput({ toolName: tool.name, summary: resultLabel, output: preview });
+          }
+        }
+        resultsByCallId.set(call.id, {
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: tool.name,
+          content: finalized.content,
+          ...(raw.isError ? { isError: true } : {}),
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const formalName = formatFormalToolName(tool.name);
+        onLog?.(`✕ ${formalName} failed: ${normalizeInline(errMsg)}`);
+        onToolOutput?.({ toolName: tool.name, summary: `✕ ${formalName}`, output: errMsg });
+        resultsByCallId.set(call.id, {
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: tool.name,
+          content: `Tool execution error: ${errMsg}`,
+          isError: true,
+        });
+      }
+    };
+
+    for (const batch of batches) {
+      if (batch.concurrent) {
+        await Promise.all(batch.items.map(execItem));
+      } else {
+        for (const item of batch.items) {
+          await execItem(item);
+        }
+      }
+    }
+
+    for (const call of res.toolCalls) {
+      const msg = resultsByCallId.get(call.id) ?? {
+        role: 'tool',
+        toolCallId: call.id,
+        toolName: call.name,
+        content: '[Missing tool result]',
+        isError: true,
+      };
+      messages.push(msg);
+    }
+
+    if (res.toolCalls.length > 0) {
+      const lastTc = res.toolCalls[res.toolCalls.length - 1];
+      const lastTool = registry.get(lastTc.name);
+      onStepCheckpoint?.(formatFormalToolStart(lastTc.name, lastTc.arguments, lastTool));
+      onMessagesUpdated?.(messages);
+    }
+
+    if (aborted || shouldStopAfterToolBatch?.()) {
+      break;
+    }
+  }
+
+  return {
+    finalText,
+    aborted,
+    stepsExecuted,
+    usage: usageAcc,
+    messages,
+  };
+}
+
+/**
+ * Execute a structured-JSON role session with at most 1 repair turn on parse or schema failure.
+ */
+export async function runStructuredJsonRole<T>(params: {
+  role: AgentRoleName;
+  binding: ResolvedModelBinding;
+  config: OrthogonalisConfig;
+  effort: EffortLevel;
+  systemPrompt: string;
+  userPrompt: string;
+  registry: ToolRegistry;
+  workspaceCwd: string;
+  fileState: FileStateCache;
+  signal: AbortSignal;
+  validator: (raw: unknown) => ValidationResult<T>;
+  llmRunner?: LlmRunner;
+  maxSteps?: number;
+  idleTimeoutMs?: number;
+  onLog?: (line: string) => void;
+  onUsage?: (delta: { tokens: number; costUsd: number }) => void;
+}): Promise<{
+  ok: true;
+  value: T;
+  usage: RoleSessionUsage;
+  aborted: boolean;
+} | {
+  ok: false;
+  error: string;
+  usage: RoleSessionUsage;
+  aborted: boolean;
+}> {
+  const session = await runRoleSession({
+    role: params.role,
+    binding: params.binding,
+    config: params.config,
+    effort: params.effort,
+    systemPrompt: params.systemPrompt,
+    userPrompt: params.userPrompt,
+    registry: params.registry,
+    workspaceCwd: params.workspaceCwd,
+    fileState: params.fileState,
+    signal: params.signal,
+    llmRunner: params.llmRunner,
+    maxSteps: params.maxSteps ?? 12,
+    idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
+    suppressRawTextStream: true,
+    onLog: params.onLog,
+    onUsage: params.onUsage,
+  });
+
+  if (session.aborted) {
+    return { ok: false, error: 'Aborted by user.', usage: session.usage, aborted: true };
+  }
+
+  const validateText = (text: string): { ok: true; value: T } | { ok: false; error: string } => {
+    const parsed = extractJsonFromText(text);
+    if (!parsed.ok) return parsed;
+    const checked = params.validator(parsed.value);
+    if (!checked.ok) {
+      return { ok: false, error: checked.errors.join('; ') };
+    }
+    return { ok: true, value: checked.value };
+  };
+
+  const firstAttempt = validateText(session.finalText);
+  if (firstAttempt.ok) {
+    return { ok: true, value: firstAttempt.value, usage: session.usage, aborted: false };
+  }
+
+  // Strictly at most 1 lightweight repair turn
+  params.onLog?.(`JSON repair turn (${firstAttempt.error})`);
+  const repairSession = await runRoleSession({
+    role: params.role,
+    binding: params.binding,
+    config: params.config,
+    effort: params.effort,
+    systemPrompt: params.systemPrompt,
+    userPrompt: `Your previous response failed JSON/schema validation with error:\n${firstAttempt.error}\n\nReturn ONLY a single valid JSON object fixing those exact errors.`,
+    warmMessages: session.messages,
+    registry: new ToolRegistry(),
+    workspaceCwd: params.workspaceCwd,
+    fileState: params.fileState,
+    signal: params.signal,
+    llmRunner: params.llmRunner,
+    maxSteps: 1,
+    idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
+    suppressRawTextStream: true,
+    onLog: params.onLog,
+    onUsage: params.onUsage,
+  });
+
+  const combinedUsage: RoleSessionUsage = {
+    calls: session.usage.calls + repairSession.usage.calls,
+    inputTokens: session.usage.inputTokens + repairSession.usage.inputTokens,
+    outputTokens: session.usage.outputTokens + repairSession.usage.outputTokens,
+    cachedInputTokens: session.usage.cachedInputTokens + repairSession.usage.cachedInputTokens,
+    latencyMs: session.usage.latencyMs + repairSession.usage.latencyMs,
+    costUsd: session.usage.costUsd + repairSession.usage.costUsd,
+    totalTokens: session.usage.totalTokens + repairSession.usage.totalTokens,
+  };
+
+  if (repairSession.aborted) {
+    return { ok: false, error: 'Aborted by user.', usage: combinedUsage, aborted: true };
+  }
+
+  const secondAttempt = validateText(repairSession.finalText);
+  if (secondAttempt.ok) {
+    return { ok: true, value: secondAttempt.value, usage: combinedUsage, aborted: false };
+  }
+
+  return {
+    ok: false,
+    error: `Structured output validation failed after repair: ${secondAttempt.error}`,
+    usage: combinedUsage,
+    aborted: false,
+  };
+}
