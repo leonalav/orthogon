@@ -24,9 +24,15 @@ import { StatusBar } from '../src/ui/components/StatusBar.js';
 import { renderHierarchyTreeWithHitMap } from '../src/ui/components/hierarchyTreeLayout.js';
 import {
   createSynchronizedStdout,
+  createTerminalInputBridge,
   createTerminalInputParser,
+  getMouseWheelDirection,
+  TerminalInputContext,
   type TerminalMouseEvent,
 } from '../src/ui/terminalInput.js';
+import { SessionScreen } from '../src/ui/screens/SessionScreen.js';
+import { inspectWorkspace } from '../src/core/workspace.js';
+import os from 'node:os';
 
 function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
@@ -608,5 +614,223 @@ test('Claude Code Ctrl+C: 1st Ctrl+C clears entire draft input cleanly and Statu
     100,
     5,
   );
-  assert.ok(statusWithHint.includes('Press Ctrl+C again to exit'));
+  assert.equal(statusWithHint.includes('Press Ctrl+C again to exit'), true);
+});
+
+test('getMouseWheelDirection decodes wheel up/down with modifiers and ignores clicks/releases', () => {
+  assert.equal(getMouseWheelDirection({ button: 64, col: 10, row: 10, pressed: true }), 'up');
+  assert.equal(getMouseWheelDirection({ button: 65, col: 10, row: 10, pressed: true }), 'down');
+  assert.equal(getMouseWheelDirection({ button: 64 | 16, col: 10, row: 10, pressed: true }), 'up');
+  assert.equal(getMouseWheelDirection({ button: 0, col: 10, row: 10, pressed: true }), null);
+  assert.equal(getMouseWheelDirection({ button: 64, col: 10, row: 10, pressed: false }), null);
+});
+
+test('SessionScreen enables mouse tracking and scrolls long report after Orchestrator completes without overscrolling', async () => {
+  const realStdin = new PassThrough() as PassThrough & {
+    isTTY: boolean;
+    setRawMode: () => void;
+    ref: () => void;
+    unref: () => void;
+  };
+  realStdin.isTTY = true;
+  realStdin.setRawMode = () => {};
+  realStdin.ref = () => {};
+  realStdin.unref = () => {};
+
+  const realStdout = new PassThrough() as PassThrough & {
+    isTTY: boolean;
+    columns: number;
+    rows: number;
+  };
+  realStdout.isTTY = true;
+  realStdout.columns = 90;
+  realStdout.rows = 18;
+
+  const ttySeqs: string[] = [];
+  let lastFrame = '';
+  realStdout.on('data', (c: Buffer) => {
+    const text = c.toString('utf8');
+    ttySeqs.push(text);
+    if (stripAnsi(text).trim().length > 0) {
+      lastFrame = text;
+    }
+  });
+
+  const bridge = createTerminalInputBridge(
+    realStdin as unknown as NodeJS.ReadStream,
+    realStdout as unknown as NodeJS.WriteStream,
+  );
+
+  let completedTree = createInitialTreeViewState({
+    runId: 'orch_done_scroll',
+    mode: 'orchestrator',
+    models: {
+      orchestrator: 'mock::opus',
+      researcher: null,
+      explorer: 'mock::flash',
+      plan_reviewer: 'mock::opus',
+      coder: 'mock::sonnet',
+      verifier_medium: 'mock::sonnet',
+      verifier_high: 'mock::opus',
+    },
+  });
+  completedTree = applyOrchestratorEvent(completedTree, {
+    type: 'fsm_transition',
+    fsmState: 'COMPLETED',
+    sizingTier: 'small',
+  });
+
+  const reportLines = Array.from(
+    { length: 40 },
+    (_, i) => `REPORT_LINE_${String(i + 1).padStart(2, '0')}`,
+  ).join('\n');
+
+  const inst = render(
+    React.createElement(
+      TerminalInputContext.Provider,
+      { value: bridge },
+      React.createElement(SessionScreen, {
+        workspace: inspectWorkspace(os.tmpdir()),
+        sessionTitle: 'Completed Orchestrator Run',
+        mode: 'ORCHESTRATOR',
+        effort: 'medium',
+        effortOpen: false,
+        supportedEfforts: ['medium'],
+        orchestratorTree: completedTree,
+        orchestratorTreeCollapsed: true,
+        entries: [{ id: 'a1', role: 'assistant', text: reportLines }],
+        contextPercent: 10,
+        costUsd: 0.3,
+        termCols: 90,
+        termRows: 18,
+        slashCommands: [],
+        workspaceFiles: [],
+        onSubmit: () => {},
+        onCycleMode: () => {},
+        onClearSession: () => {},
+        onAbortStream: () => {},
+        onToggleActivity: () => {},
+        onToggleAllActivity: () => {},
+        onApplyEffort: () => {},
+        onCancelEffort: () => {},
+      }),
+    ),
+    {
+      stdout: realStdout as unknown as NodeJS.WriteStream,
+      stdin: bridge.inkStdin,
+      debug: true,
+    },
+  );
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(ttySeqs.some((s) => s.includes('\x1b[?1000h\x1b[?1006h')));
+  const initialClean = stripAnsi(lastFrame);
+  assert.ok(initialClean.includes('REPORT_LINE_40'));
+
+  // Wheel up once: scrolls up and shows scroll indicator
+  realStdin.write('\x1b[<64;20;10M');
+  await new Promise((r) => setTimeout(r, 60));
+  const afterOneWheelUp = stripAnsi(lastFrame);
+  assert.ok(afterOneWheelUp.includes('↑ scrolled (+3 lines'));
+  assert.ok(afterOneWheelUp.includes('Wheel/PgDn/Ctrl+D'));
+
+  // Repeated wheel up must clamp cleanly so REPORT_LINE_01 stays visible (no overscroll into blank void)
+  for (let i = 0; i < 30; i++) {
+    realStdin.write('\x1b[<64;20;10M');
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  const afterManyWheelUp = stripAnsi(lastFrame);
+  assert.ok(afterManyWheelUp.includes('REPORT_LINE_01'));
+
+  // Wheel down repeatedly returns to bottom and clears scroll indicator
+  for (let i = 0; i < 30; i++) {
+    realStdin.write('\x1b[<65;20;10M');
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  const afterWheelDown = stripAnsi(lastFrame);
+  assert.ok(!afterWheelDown.includes('↑ scrolled'));
+  assert.ok(afterWheelDown.includes('REPORT_LINE_40'));
+
+  inst.unmount();
+  bridge.dispose();
+  assert.ok(ttySeqs.some((s) => s.includes('\x1b[?1000l\x1b[?1006l')));
+});
+
+test('AgentInspectorView responds to SGR mouse wheel events to scroll logs', async () => {
+  const realStdin = new PassThrough() as PassThrough & {
+    isTTY: boolean;
+    setRawMode: () => void;
+    ref: () => void;
+    unref: () => void;
+  };
+  realStdin.isTTY = true;
+  realStdin.setRawMode = () => {};
+  realStdin.ref = () => {};
+  realStdin.unref = () => {};
+
+  const realStdout = new PassThrough() as PassThrough & {
+    isTTY: boolean;
+    columns: number;
+    rows: number;
+  };
+  realStdout.isTTY = true;
+  realStdout.columns = 100;
+  realStdout.rows = 24;
+
+  const bridge = createTerminalInputBridge(
+    realStdin as unknown as NodeJS.ReadStream,
+    realStdout as unknown as NodeJS.WriteStream,
+  );
+
+  const tree = createInitialTreeViewState({
+    runId: 'orch_insp_wheel',
+    mode: 'orchestrator',
+    models: {
+      orchestrator: 'mock::opus',
+      researcher: null,
+      explorer: null,
+      plan_reviewer: null,
+      coder: 'mock::sonnet',
+      verifier_medium: 'mock::sonnet',
+      verifier_high: 'mock::opus',
+    },
+  });
+
+  let inspState = createAgentInspectorState('orchestrator', 'coder');
+  const changes: number[] = [];
+
+  const inst = render(
+    React.createElement(
+      TerminalInputContext.Provider,
+      { value: bridge },
+      React.createElement(AgentInspectorView, {
+        tree,
+        state: inspState,
+        width: 96,
+        maxHeight: 16,
+        onChangeState: (next) => {
+          inspState = next;
+          changes.push(next.scrollLeft);
+        },
+        onClose: () => {},
+      }),
+    ),
+    {
+      stdout: realStdout as unknown as NodeJS.WriteStream,
+      stdin: bridge.inkStdin,
+      debug: true,
+    },
+  );
+
+  await new Promise((r) => setTimeout(r, 60));
+  realStdin.write('\x1b[<64;20;8M');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(inspState.scrollLeft, 3);
+  realStdin.write('\x1b[<65;20;8M');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(inspState.scrollLeft, 0);
+  assert.ok(changes.includes(3));
+
+  inst.unmount();
+  bridge.dispose();
 });

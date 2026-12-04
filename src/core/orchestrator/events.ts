@@ -93,6 +93,7 @@ export type OrchestratorEvent =
     }
   | {
       type: 'run_finished';
+      health?: import('./schema.js').TelemetryState['health'];
       fsmState: FsmState;
       summary: string;
       interruptedRole?: TreeNodeRole;

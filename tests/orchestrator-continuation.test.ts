@@ -322,6 +322,8 @@ test('Parallel discovery runs explorer and researcher concurrently, supports mid
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-resume-cont-'));
   t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
   fs.writeFileSync(path.join(ws, 'README.md'), '# App\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'seed.js'), 'export const seed = 1;\n');
+  fs.writeFileSync(path.join(ws, 'package.json'), '{"dependencies":{"example-third-party":"1.0.0"}}');
 
   const cfg = makeConfiguredConfig();
   let inFlightDiscovery = 0;
@@ -390,6 +392,7 @@ test('Parallel discovery runs explorer and researcher concurrently, supports mid
               phases: [
                 {
                   phase_id: 'P0',
+                  kind: 'mutation',
                   title: 'Create module',
                   is_phase_zero: false,
                   depends_on: [],
@@ -565,7 +568,8 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
     fs.rmSync(ws, { recursive: true, force: true });
   });
 
-  fs.writeFileSync(path.join(ws, 'existing.txt'), 'original content\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'existing.js'), 'original content\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'seed.js'), 'export const seed = 1;\n');
   assert.equal(isTransientUpstreamError(new Error('HTTP 429: Upstream rate limit exceeded')), true);
   assert.equal(isTransientUpstreamError(new Error('Invalid API schema syntax')), false);
   assert.equal(
@@ -627,17 +631,18 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
             arguments: {
               sizing_tier: 'small',
               execution_strategy: 'per_plan',
-              rationale: 'Modify existing.txt cleanly.',
+              rationale: 'Modify existing.js cleanly.',
               locked_contract_paths: [],
               phases: [
                 {
                   phase_id: 'P0',
-                  title: 'Update existing.txt',
+                  kind: 'mutation',
+                  title: 'Update existing.js',
                   is_phase_zero: false,
                   depends_on: [],
-                  owned_paths: ['existing.txt'],
-                  spec_summary: 'Update existing.txt',
-                  acceptance_criteria: ['existing.txt updated'],
+                  owned_paths: ['existing.js'],
+                  spec_summary: 'Update existing.js',
+                  acceptance_criteria: ['existing.js updated'],
                   deterministic_checks: ['node -e "console.log(\'det check ok\')"'],
                 },
               ],
@@ -657,7 +662,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
         return {
           text: '',
           thinking: '',
-          toolCalls: [{ id: 'r1', name: 'read', arguments: { path: 'existing.txt' } }],
+          toolCalls: [{ id: 'r1', name: 'read', arguments: { path: 'existing.js' } }],
           stopReason: 'tool_use',
           usage: usage(50, 20),
         };
@@ -670,7 +675,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
             {
               id: 'w1',
               name: 'write',
-              arguments: { path: 'existing.txt', content: 'mutated by coder\n' },
+              arguments: { path: 'existing.js', content: 'mutated by coder\n' },
             },
           ],
           stopReason: 'tool_use',
@@ -685,7 +690,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
             id: 'po1',
             name: 'pass_over',
             arguments: {
-              implemented_criteria: { updated: 'existing.txt:1' },
+              implemented_criteria: { updated: 'existing.js:1' },
               commands_run: [{ command: 'node -e "process.exit(0)"', exit_code: 0 }],
               notes_for_verifier: 'Updated',
             },
@@ -698,7 +703,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
     return {
       text: JSON.stringify({
         verdict: 'PASS',
-        criteria_audit: [{ criterion: 'updated', status: 'met', evidence: 'existing.txt:1' }],
+        criteria_audit: [{ criterion: 'updated', status: 'met', evidence: 'existing.js:1' }],
         defects: [],
         escalation_reason: null,
       }),
@@ -731,7 +736,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
     () =>
       runAgentEngine({
         mode: 'orchestrator',
-        userGoal: 'Update existing.txt',
+        userGoal: 'Update existing.js',
         config: cfg,
         workspaceCwd: ws,
         effort: 'medium',
@@ -771,11 +776,11 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
   });
 
   assert.equal(finished.fsm_state, 'COMPLETED');
-  assert.equal(fs.readFileSync(path.join(ws, 'existing.txt'), 'utf8'), 'mutated by coder\n');
+  assert.equal(fs.readFileSync(path.join(ws, 'existing.js'), 'utf8'), 'mutated by coder\n');
   assert.ok(toolOutputsSeen.some((o) => o.includes('mutated by coder')));
   assert.ok(toolOutputsSeen.some((o) => o.includes('det check ok')));
 
-  // Rewind via fileHistory restores existing.txt back to pre-orchestrator state
+  // Rewind via fileHistory restores existing.js back to pre-orchestrator state
   await fileHistoryRewind({
     sessionId: 'sess_429_restore',
     state: fhState,
@@ -783,7 +788,7 @@ test('Transient 429 preserves non-terminal fsm_state + sessionId in continuation
     workspaceCwd: ws,
     isSshWorkspace: false,
   });
-  assert.equal(fs.readFileSync(path.join(ws, 'existing.txt'), 'utf8'), 'original content\n');
+  assert.equal(fs.readFileSync(path.join(ws, 'existing.js'), 'utf8'), 'original content\n');
 });
 
 test('roleRunner retries transient API errors visibly and throws RoleExecutionError when exhausted', async (t) => {
@@ -910,6 +915,8 @@ test('AgentInterruptedError resumes exact interrupted agent: researcher after pa
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-exact-resume-'));
   t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
   fs.writeFileSync(path.join(ws, 'README.md'), '# Demo\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'seed.js'), 'export const seed = 1;\n');
+  fs.writeFileSync(path.join(ws, 'package.json'), '{"dependencies":{"example-third-party":"1.0.0"}}');
 
   const cfg = makeConfiguredConfig();
   let expCalls = 0;
@@ -972,6 +979,7 @@ test('AgentInterruptedError resumes exact interrupted agent: researcher after pa
               phases: [
                 {
                   phase_id: 'P0',
+                  kind: 'mutation',
                   title: 'Write module',
                   is_phase_zero: true,
                   depends_on: [],

@@ -1,6 +1,6 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
-import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Box, Text } from 'ink';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Box, measureElement, Text } from 'ink';
 import { formatAttachmentChip } from '../../core/media.js';
 import { ActivityBlock } from '../components/ActivityBlock.js';
 import { AgentInspectorView, } from '../components/AgentInspectorView.js';
@@ -18,7 +18,7 @@ import { RevertBar } from '../components/RevertBar.js';
 import { Spinner } from '../components/Spinner.js';
 import { StatusBar } from '../components/StatusBar.js';
 import { TasksBar } from '../components/TasksBar.js';
-import { TerminalInputContext, useTerminalMouse } from '../terminalInput.js';
+import { getMouseWheelDirection, TerminalInputContext, useTerminalMouse } from '../terminalInput.js';
 import { THEME } from '../theme.js';
 const TranscriptEntry = React.memo(({ entry, isLatestActivity, isStreamingEntry, inlineTokens, termCols, userPromptsExpanded = false, }) => {
     if (entry.role === 'user') {
@@ -41,12 +41,31 @@ export function computeTranscriptWindowSize(scrollOffset, totalEntries) {
 }
 export const SessionScreen = ({ workspace, sessionTitle, isNamingTitle = false, isStreaming = false, mode, effort, permissionTier = 'request-review', sandboxMode = 'off', effortOpen, pendingApproval = null, pendingQuestion = null, orchestratorTree = null, orchestratorTreeCollapsed = false, inspectedRole = null, inspectorState = null, pendingPlanApproval = null, pendingInterruptResume = null, tasksOpen = false, backgroundTasks = [], bgTaskCount = 0, queuedSteeringCount = 0, revertState = null, copyState = null, seedPrompt = null, clearDraftNonce = 0, ctrlCExitHint = false, supportedEfforts, activeProviderKind, activeModelLabel, entries, contextPercent, costUsd, hasUnknownCost = false, termCols, termRows, slashCommands, workspaceFiles, onSubmit, onQueueSteering, onCycleMode, onClearSession, onAbortStream, onToggleActivity, onToggleAllActivity, onApplyEffort, onCancelEffort, onResolveApproval, onResolveQuestion, onResolvePlanApproval, onRespondInterruptResume, onOpenAgentInspector, onInspectorStateChange, onCloseAgentInspector, onReadTaskOutput, onStopTask, onCloseTasks, onRevertExecute, onCancelRevert, onOpenRevert, onHasDraftChange, onCopyExecute, onCancelCopy, }) => {
     const [scrollOffset, setScrollOffset] = useState(0);
+    const viewportRef = useRef(null);
+    const contentRef = useRef(null);
+    const windowInfoRef = useRef({ entryWindowSize: 0, totalEntries: 0 });
     const lastEntryId = entries[entries.length - 1]?.id ?? '';
     useEffect(() => {
         setScrollOffset(0);
     }, [entries.length, lastEntryId]);
     const handleScrollTranscript = useCallback((deltaLines) => {
-        setScrollOffset((prev) => Math.max(0, Math.min(2000, prev + deltaLines)));
+        setScrollOffset((prev) => {
+            const nextRaw = prev + deltaLines;
+            if (nextRaw <= 0)
+                return 0;
+            const { entryWindowSize: mounted, totalEntries } = windowInfoRef.current;
+            const allMounted = mounted >= totalEntries;
+            if (allMounted && viewportRef.current && contentRef.current) {
+                const vpH = measureElement(viewportRef.current).height;
+                const contentH = measureElement(contentRef.current).height;
+                if (vpH > 0 && contentH > 0) {
+                    const extraRow = prev === 0 && deltaLines > 0 ? 1 : 0;
+                    const maxScroll = Math.max(0, contentH - Math.max(1, vpH - extraRow));
+                    return Math.max(0, Math.min(maxScroll, nextRaw));
+                }
+            }
+            return Math.max(0, Math.min(2000, nextRaw));
+        });
     }, []);
     const maxTitleLen = Math.max(16, termCols - 38);
     const displayTitle = sessionTitle.length > maxTitleLen
@@ -71,6 +90,7 @@ export const SessionScreen = ({ workspace, sessionTitle, isNamingTitle = false, 
     }, [entries]);
     // Keep default transcript rendering capped at 16 entries; expand up to all entries while scrolled up.
     const entryWindowSize = computeTranscriptWindowSize(scrollOffset, entries.length);
+    windowInfoRef.current = { entryWindowSize, totalEntries: entries.length };
     const visibleEntries = useMemo(() => (entryWindowSize > 0 ? entries.slice(-entryWindowSize) : []), [entries, entryWindowSize]);
     const inlineTokens = useMemo(() => new Set(slashCommands
         .filter((c) => c.category !== 'CONFIG' && c.category !== 'MODE' && c.category !== 'SESSION')
@@ -90,11 +110,11 @@ export const SessionScreen = ({ workspace, sessionTitle, isNamingTitle = false, 
     useEffect(() => {
         if (!terminalBridge)
             return;
-        terminalBridge.setMouseTracking(Boolean(orchestratorTree));
+        terminalBridge.setMouseTracking(true);
         return () => {
             terminalBridge.setMouseTracking(false);
         };
-    }, [orchestratorTree, terminalBridge]);
+    }, [terminalBridge]);
     const treePanelWidth = Math.max(36, termCols - 2);
     const treeMetrics = useMemo(() => {
         if (!orchestratorTree || inspectorOpen)
@@ -102,8 +122,19 @@ export const SessionScreen = ({ workspace, sessionTitle, isNamingTitle = false, 
         return getOrchestratorTreePanelMetrics(orchestratorTree, treePanelWidth, orchestratorTreeCollapsed, inspectedRole);
     }, [inspectorOpen, inspectedRole, orchestratorTree, orchestratorTreeCollapsed, treePanelWidth]);
     useTerminalMouse(useCallback((ev) => {
-        if (!ev.pressed || ev.button !== 0 || !treeMetrics || !onOpenAgentInspector)
+        const wheel = getMouseWheelDirection(ev);
+        if (wheel !== null) {
+            handleScrollTranscript(wheel === 'up' ? 3 : -3);
             return;
+        }
+        if (!ev.pressed ||
+            ev.button !== 0 ||
+            orchestratorTreeCollapsed ||
+            !treeMetrics ||
+            treeMetrics.hitRegions.length === 0 ||
+            !onOpenAgentInspector) {
+            return;
+        }
         // Bottom stack from frameRows down: StatusBar(1) + Composer(3) + optional queued(1) + optional PlanApprovalBar
         const bottomStackRows = 1 +
             3 +
@@ -125,11 +156,20 @@ export const SessionScreen = ({ workspace, sessionTitle, isNamingTitle = false, 
                 return;
             }
         }
-    }, [frameRows, onOpenAgentInspector, pendingPlanApproval, queuedSteeringCount, treeMetrics]), Boolean(orchestratorTree && !inspectorOpen));
-    return (_jsxs(Box, { flexDirection: "column", width: termCols, height: frameRows, children: [_jsx(Box, { flexShrink: 0, children: _jsx(HeaderBar, { leftLabel: headerLeft, rightLabel: headerRight, width: termCols }) }), _jsx(Box, { flexGrow: 1, flexShrink: 1, minHeight: 0, flexDirection: "column", paddingX: 1, paddingY: 0, overflow: "hidden", justifyContent: "flex-end", children: _jsx(Box, { flexShrink: 0, flexDirection: "column", gap: 1, marginBottom: -scrollOffset, children: visibleEntries.map((entry, idx) => {
+    }, [
+        frameRows,
+        handleScrollTranscript,
+        onOpenAgentInspector,
+        orchestratorTreeCollapsed,
+        pendingInterruptResume,
+        pendingPlanApproval,
+        queuedSteeringCount,
+        treeMetrics,
+    ]), !inspectorOpen && !pendingPlanApproval);
+    return (_jsxs(Box, { flexDirection: "column", width: termCols, height: frameRows, children: [_jsx(Box, { flexShrink: 0, children: _jsx(HeaderBar, { leftLabel: headerLeft, rightLabel: headerRight, width: termCols }) }), _jsx(Box, { ref: viewportRef, flexGrow: 1, flexShrink: 1, minHeight: 0, flexDirection: "column", paddingX: 1, paddingY: 0, overflow: "hidden", justifyContent: "flex-end", children: _jsx(Box, { ref: contentRef, flexShrink: 0, flexDirection: "column", gap: 1, marginBottom: -scrollOffset, children: visibleEntries.map((entry, idx) => {
                         const isLastEntry = idx === visibleEntries.length - 1;
                         return (_jsx(TranscriptEntry, { entry: entry, isLatestActivity: entry.id === latestActivityId, isStreamingEntry: Boolean(isStreaming && isLastEntry), inlineTokens: inlineTokens, termCols: termCols }, entry.id));
-                    }) }) }), scrollOffset > 0 ? (_jsx(Box, { flexShrink: 0, justifyContent: "flex-end", paddingX: 1, children: _jsx(Text, { color: THEME.inkMuted, children: `↑ scrolled (+${scrollOffset} lines · PgDn/Ctrl+D for bottom)` }) })) : null, orchestratorTree && inspectorState && onInspectorStateChange && onCloseAgentInspector ? (_jsx(Box, { flexShrink: 0, paddingX: 1, children: _jsx(AgentInspectorView, { tree: orchestratorTree, state: inspectorState, width: Math.max(40, termCols - 2), maxHeight: Math.max(10, frameRows - 8), onChangeState: onInspectorStateChange, onClose: onCloseAgentInspector }) })) : orchestratorTree ? (_jsx(Box, { flexShrink: 0, paddingX: 1, children: _jsx(OrchestratorTreePanel, { tree: orchestratorTree, width: Math.max(36, termCols - 2), collapsed: orchestratorTreeCollapsed, inspectedRole: inspectedRole }) })) : null, pendingPlanApproval && onResolvePlanApproval ? (_jsx(Box, { flexShrink: 0, children: _jsx(PlanApprovalBar, { request: pendingPlanApproval, width: termCols, onRespond: onResolvePlanApproval }) })) : null, pendingInterruptResume && onRespondInterruptResume ? (_jsx(Box, { flexShrink: 0, children: _jsx(InterruptResumeBar, { request: pendingInterruptResume, width: termCols, onRespond: onRespondInterruptResume }) })) : null, effortOpen ? (_jsx(Box, { flexShrink: 0, children: _jsx(EffortBar, { supportedEfforts: supportedEfforts, currentEffort: effort, width: termCols, providerKind: activeProviderKind, modelLabel: activeModelLabel, onApply: onApplyEffort, onCancel: onCancelEffort }) })) : null, pendingApproval && onResolveApproval ? (_jsx(Box, { flexShrink: 0, children: _jsx(ApprovalBar, { request: pendingApproval, width: termCols, onRespond: onResolveApproval }) })) : null, pendingQuestion && onResolveQuestion ? (_jsx(Box, { flexShrink: 0, children: _jsx(QuestionBar, { request: pendingQuestion, width: termCols, onRespond: onResolveQuestion }) })) : null, tasksOpen && onReadTaskOutput && onStopTask && onCloseTasks ? (_jsx(Box, { flexShrink: 0, children: _jsx(TasksBar, { tasks: backgroundTasks, width: termCols, onReadOutput: onReadTaskOutput, onStopTask: onStopTask, onClose: onCloseTasks }) })) : null, queuedSteeringCount > 0 ? (_jsx(Box, { flexShrink: 0, paddingX: 2, children: _jsx(Text, { color: THEME.accent, children: `↳ Queued (${queuedSteeringCount}) · steers agent on next step` }) })) : null, revertState && onRevertExecute && onCancelRevert ? (_jsx(Box, { flexShrink: 0, children: _jsx(RevertBar, { sessionId: revertState.sessionId, entries: entries, fileHistory: revertState.fileHistory, workspace: workspace, preselectedEntryId: revertState.preselectedEntryId, width: termCols, onExecute: onRevertExecute, onCancel: onCancelRevert }) })) : null, copyState && onCopyExecute && onCancelCopy ? (_jsx(Box, { flexShrink: 0, children: _jsx(CopyBar, { fullText: copyState.fullText, codeBlocks: copyState.codeBlocks, messageAge: copyState.messageAge, width: termCols, onExecute: onCopyExecute, onCancel: onCancelCopy }) })) : null, _jsx(Box, { flexShrink: 0, children: _jsx(Composer, { mode: mode, width: termCols, termRows: frameRows, isActive: composerActive, isStreaming: isStreaming, workspaceCwd: workspace.cwd, slashCommands: slashCommands, workspaceFiles: workspaceFiles, seedPrompt: seedPrompt, clearDraftNonce: clearDraftNonce, allowQueueWhileStreaming: Boolean(onQueueSteering), placeholder: pendingApproval
+                    }) }) }), scrollOffset > 0 ? (_jsx(Box, { flexShrink: 0, justifyContent: "flex-end", paddingX: 1, children: _jsx(Text, { color: THEME.inkMuted, children: `↑ scrolled (+${scrollOffset} lines · Wheel/PgDn/Ctrl+D for bottom)` }) })) : null, !pendingPlanApproval && orchestratorTree && inspectorState && onInspectorStateChange && onCloseAgentInspector ? (_jsx(Box, { flexShrink: 0, paddingX: 1, children: _jsx(AgentInspectorView, { tree: orchestratorTree, state: inspectorState, width: Math.max(40, termCols - 2), maxHeight: Math.max(10, frameRows - 8), onChangeState: onInspectorStateChange, onClose: onCloseAgentInspector }) })) : !pendingPlanApproval && orchestratorTree ? (_jsx(Box, { flexShrink: 0, paddingX: 1, children: _jsx(OrchestratorTreePanel, { tree: orchestratorTree, width: Math.max(36, termCols - 2), collapsed: orchestratorTreeCollapsed, inspectedRole: inspectedRole }) })) : null, pendingPlanApproval && onResolvePlanApproval ? (_jsx(Box, { flexShrink: 0, children: _jsx(PlanApprovalBar, { request: pendingPlanApproval, width: termCols, maxHeight: Math.max(10, frameRows - 7), onRespond: onResolvePlanApproval }, pendingPlanApproval.runId) })) : null, pendingInterruptResume && onRespondInterruptResume ? (_jsx(Box, { flexShrink: 0, children: _jsx(InterruptResumeBar, { request: pendingInterruptResume, width: termCols, onRespond: onRespondInterruptResume }) })) : null, effortOpen ? (_jsx(Box, { flexShrink: 0, children: _jsx(EffortBar, { supportedEfforts: supportedEfforts, currentEffort: effort, width: termCols, providerKind: activeProviderKind, modelLabel: activeModelLabel, onApply: onApplyEffort, onCancel: onCancelEffort }) })) : null, pendingApproval && onResolveApproval ? (_jsx(Box, { flexShrink: 0, children: _jsx(ApprovalBar, { request: pendingApproval, width: termCols, onRespond: onResolveApproval }) })) : null, pendingQuestion && onResolveQuestion ? (_jsx(Box, { flexShrink: 0, children: _jsx(QuestionBar, { request: pendingQuestion, width: termCols, onRespond: onResolveQuestion }) })) : null, tasksOpen && onReadTaskOutput && onStopTask && onCloseTasks ? (_jsx(Box, { flexShrink: 0, children: _jsx(TasksBar, { tasks: backgroundTasks, width: termCols, onReadOutput: onReadTaskOutput, onStopTask: onStopTask, onClose: onCloseTasks }) })) : null, queuedSteeringCount > 0 ? (_jsx(Box, { flexShrink: 0, paddingX: 2, children: _jsx(Text, { color: THEME.accent, children: `↳ Queued (${queuedSteeringCount}) · steers agent on next step` }) })) : null, revertState && onRevertExecute && onCancelRevert ? (_jsx(Box, { flexShrink: 0, children: _jsx(RevertBar, { sessionId: revertState.sessionId, entries: entries, fileHistory: revertState.fileHistory, workspace: workspace, preselectedEntryId: revertState.preselectedEntryId, width: termCols, onExecute: onRevertExecute, onCancel: onCancelRevert }) })) : null, copyState && onCopyExecute && onCancelCopy ? (_jsx(Box, { flexShrink: 0, children: _jsx(CopyBar, { fullText: copyState.fullText, codeBlocks: copyState.codeBlocks, messageAge: copyState.messageAge, width: termCols, onExecute: onCopyExecute, onCancel: onCancelCopy }) })) : null, _jsx(Box, { flexShrink: 0, children: _jsx(Composer, { mode: mode, width: termCols, termRows: frameRows, isActive: composerActive, isStreaming: isStreaming, workspaceCwd: workspace.cwd, slashCommands: slashCommands, workspaceFiles: workspaceFiles, seedPrompt: seedPrompt, clearDraftNonce: clearDraftNonce, allowQueueWhileStreaming: Boolean(onQueueSteering), placeholder: pendingApproval
                         ? 'Respond to approval prompt above (y/a/n/f/Esc)...'
                         : pendingPlanApproval
                             ? 'Approve, revise, or cancel plan above (Enter/a/r/Esc)...'

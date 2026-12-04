@@ -324,6 +324,9 @@ const RESUME_FOLLOWUP_RE = /^(continue|resume|retry|keep going|go on|proceed|try
 /** Decide whether a follow-up prompt in ORCHESTRATOR mode resumes an incomplete run or starts a context-aware continuation run. */
 export function classifyOrchestratorFollowUp(params) {
     const trimmed = params.input.trim();
+    if (params.latestRun?.fsm_state === 'BLOCKED_NEEDS_USER' && !/^\/(?:cancel|new)\b/i.test(trimmed)) {
+        return { kind: 'resume_run', runId: params.latestRun.run_id, userReply: trimmed };
+    }
     const normalized = trimmed.toLowerCase().replace(/[.!?,;:]+$/g, '').trim();
     if (params.latestRun &&
         params.latestRun.fsm_state !== 'COMPLETED' &&

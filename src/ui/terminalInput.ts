@@ -9,6 +9,19 @@ export interface TerminalMouseEvent {
   pressed: boolean;
 }
 
+/**
+ * Decodes X11/SGR mouse wheel events (`button` bit 6 set: 64 = wheel up, 65 = wheel down,
+ * preserving modifier bits like Ctrl=16 / Shift=4 / Meta=8).
+ */
+export function getMouseWheelDirection(ev: TerminalMouseEvent): 'up' | 'down' | null {
+  if (!ev.pressed) return null;
+  if ((ev.button & 64) === 0) return null;
+  const dir = ev.button & 3;
+  if (dir === 0) return 'up';
+  if (dir === 1) return 'down';
+  return null;
+}
+
 export interface TerminalInputParserCallbacks {
   onPaste: (text: string) => void;
   onMouse: (ev: TerminalMouseEvent) => void;

@@ -3,6 +3,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { getOrthogonHome } from '../customize.js';
 import { expandTilde } from '../workspace.js';
+/** Canonical lock/scope key across native Windows and WSL drive mounts. */
+export function toRepoRelativePosix(rawPath, workspaceRoot) {
+    const canonical = (p) => path.posix.normalize(p.replace(/\\/g, '/')
+        .replace(/^\/mnt\/([a-z])(?=\/)/i, (_, drive) => `${drive.toUpperCase()}:`));
+    const target = canonical(rawPath);
+    const root = canonical(workspaceRoot).replace(/\/$/, '');
+    const windows = /^[a-z]:/i.test(root);
+    const compare = (v) => windows ? v.toLowerCase() : v;
+    if (compare(target) === compare(root))
+        return '.';
+    if (compare(target).startsWith(compare(root) + '/'))
+        return target.slice(root.length + 1);
+    if (target.startsWith('/') || /^[a-z]:/i.test(target) || target === '..' || target.startsWith('../')) {
+        throw new Error(`Path is outside the workspace: ${rawPath}`);
+    }
+    return target.replace(/^\.\//, '');
+}
 export function normalizePathForCompare(p) {
     const resolved = path.resolve(p);
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -32,6 +49,13 @@ export function resolveToolPath(rawPath, workspaceCwd) {
     if (!trimmed)
         return path.resolve(workspaceCwd);
     const expanded = expandTilde(trimmed);
+    // Map only aliases of this workspace; external paths retain normal permission handling.
+    if (/^(?:[a-z]:[\\/]|\/mnt\/[a-z](?:\/|$))/i.test(expanded)) {
+        try {
+            return path.resolve(workspaceCwd, toRepoRelativePosix(expanded, workspaceCwd));
+        }
+        catch { /* outside the workspace: resolve normally below */ }
+    }
     if (path.isAbsolute(expanded)) {
         return path.resolve(expanded);
     }

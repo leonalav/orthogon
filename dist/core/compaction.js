@@ -67,6 +67,21 @@ export function shouldAutoCompact(activeTokens, contextWindow) {
     const threshold = Math.min(Math.floor(contextWindow * AUTO_COMPACT_RATIO), Math.max(Math.floor(contextWindow * 0.5), contextWindow - COMPACT_RESERVE_TOKENS));
     return activeTokens >= threshold;
 }
+/** Cheap role-loop pruning at 75%, preserving the static prefix and complete tool batches. */
+export function compactRoleMessages(messages, contextWindow) {
+    if (estimateLlmMessageListTokens(messages) < contextWindow * 0.75)
+        return [...messages];
+    const pruned = microCompactMessages(messages, { keepRecentToolResults: 2 }).messages;
+    if (estimateLlmMessageListTokens(pruned) < contextWindow * 0.75)
+        return pruned;
+    let tailStart = Math.max(2, pruned.length - 6);
+    while (tailStart < pruned.length && pruned[tailStart].role === 'tool')
+        tailStart++;
+    if (tailStart <= 2)
+        return pruned;
+    const summary = buildFallbackCompactionSummary(pruned.slice(2, tailStart));
+    return [...pruned.slice(0, 2), { role: 'user', content: `## Compacted role progress\n${summary}` }, ...pruned.slice(tailStart)];
+}
 function serializeTranscriptForCompaction(messages) {
     const parts = [];
     for (const m of messages) {

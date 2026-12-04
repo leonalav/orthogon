@@ -8,7 +8,9 @@ import { ToolRegistry } from '../tools/registry.js';
 import { isToolConcurrencySafe, } from '../tools/types.js';
 import { editTool, globTool, grepTool, lspTool, patchTool, readTool, shellTool, taskOutputTool, taskStopTool, webfetchTool, websearchTool, writeTool, } from '../tools/builtin/index.js';
 import { calculateTurnCostUsd } from '../usage.js';
-import { validateCoderPassOverPayload, validateEscalateBlockerPayload, validateOrchestratorPlanPayload, } from './schema.js';
+import { compactRoleMessages } from '../compaction.js';
+import { ROLE_TURN_CAPS } from './circuitBreaker.js';
+import { validateOrchestratorDecision, validateCoderPassOverPayload, validateEscalateBlockerPayload, validateOrchestratorPlanPayload, } from './schema.js';
 /** Error carrying the exact agent role that stopped so callers can pause and resume it deterministically. */
 export class RoleExecutionError extends Error {
     role;
@@ -54,7 +56,7 @@ function killProcessTree(pid) {
         }
     }
 }
-export async function runDeterministicChecks(commands, workspaceCwd, signal, timeoutMs = 120_000) {
+export async function runDeterministicChecks(commands, workspaceCwd, signal, timeoutMs = 300_000) {
     const results = [];
     for (const rawCmd of commands) {
         const command = rawCmd.trim();
@@ -86,6 +88,10 @@ export async function runDeterministicChecks(commands, workspaceCwd, signal, tim
             });
             let stdout = '';
             let stderr = '';
+            const boundedAppend = (current, chunk) => {
+                const joined = current + chunk.toString('utf8');
+                return joined.length <= 256_000 ? joined : joined.slice(0, 128_000) + '\n[stream middle omitted]\n' + joined.slice(-128_000);
+            };
             let settled = false;
             let aborted = false;
             const finish = (exitCode) => {
@@ -97,8 +103,10 @@ export async function runDeterministicChecks(commands, workspaceCwd, signal, tim
                 resolve({
                     command,
                     exitCode,
-                    stdout: stdout.slice(0, 64_000),
-                    stderr: stderr.slice(0, 64_000),
+                    stdout: finalizeToolOutput({ toolName: 'shell', callId: `gate_${start}_stdout`, sessionId: 'deterministic',
+                        output: stdout, maxChars: 8000, maxLines: 120, mode: 'head-tail' }).content,
+                    stderr: finalizeToolOutput({ toolName: 'shell', callId: `gate_${start}_stderr`, sessionId: 'deterministic',
+                        output: stderr, maxChars: 8000, maxLines: 120, mode: 'head-tail' }).content,
                     durationMs: Date.now() - start,
                     passed: !aborted && exitCode === 0,
                     aborted,
@@ -118,12 +126,10 @@ export async function runDeterministicChecks(commands, workspaceCwd, signal, tim
             }, timeoutMs);
             signal.addEventListener('abort', onAbort, { once: true });
             child.stdout?.on('data', (chunk) => {
-                if (stdout.length < 64_000)
-                    stdout += chunk.toString('utf8');
+                stdout = boundedAppend(stdout, chunk);
             });
             child.stderr?.on('data', (chunk) => {
-                if (stderr.length < 64_000)
-                    stderr += chunk.toString('utf8');
+                stderr = boundedAppend(stderr, chunk);
             });
             child.on('error', (err) => {
                 stderr += `\n${err.message}`;
@@ -246,13 +252,20 @@ export function createOrchestratorRegistry(handlers) {
                 execution_strategy: { type: 'string', enum: ['per_phase', 'per_plan'] },
                 rationale: { type: 'string' },
                 locked_contract_paths: { type: 'array', items: { type: 'string' } },
-                phases: { type: 'array', items: { type: 'object' } },
+                phases: { type: 'array', items: { type: 'object', required: ['kind'],
+                        properties: { kind: { type: 'string', enum: ['mutation', 'read_only'] } } } },
+                scaffolded_paths: { type: 'array', items: { type: 'object', required: ['path', 'owner_phase_id'],
+                        properties: { path: { type: 'string' }, owner_phase_id: { type: 'string' } } } },
+                authorized_test_edits: { type: 'array', items: { type: 'string' } },
                 integration_checks: { type: 'array', items: { type: 'string' } },
                 open_assumptions: { type: 'array', items: { type: 'string' } },
             },
         },
         execute: async (input) => {
-            const check = validateOrchestratorPlanPayload(input);
+            const check = validateOrchestratorPlanPayload(input, {
+                allowUnlockedPaths: handlers.allowUnlockedPaths,
+                workspaceRoot: handlers.workspaceRoot,
+            });
             if (!check.ok) {
                 return {
                     output: `Invalid plan payload: ${check.errors.join('; ')}`,
@@ -268,6 +281,23 @@ export function createOrchestratorRegistry(handlers) {
         },
     };
     reg.register(submitPlan);
+    if (handlers.onDecision)
+        reg.register({
+            name: 'submit_decision', description: 'Choose retry_phase, replan, or halt immediately for required owner input.',
+            activityKind: 'thinking', isReadOnly: () => true,
+            inputSchema: { type: 'object', required: ['nextAction'], properties: {
+                    nextAction: { type: 'string', enum: ['retry_phase', 'replan', 'block_needs_user'] },
+                    userQuestion: { type: 'string' }, missingInputs: { type: 'array', items: { type: 'string' } },
+                    plan: { type: 'object' },
+                } },
+            execute: async (input) => {
+                const checked = validateOrchestratorDecision(input, { allowUnlockedPaths: handlers.allowUnlockedPaths, workspaceRoot: handlers.workspaceRoot });
+                if (!checked.ok)
+                    return { output: checked.errors.join('; '), isError: true, activityTitle: 'Invalid decision' };
+                handlers.onDecision(checked.value);
+                return { output: 'Decision accepted by harness.', activityTitle: 'Submitted orchestration decision' };
+            },
+        });
     return reg;
 }
 /** Coder / Executor: full read/write/shell tools + pass_over + escalate_blocker. */
@@ -515,6 +545,10 @@ export function formatCoderToolOutputPreview(toolName, input, rawOutput) {
 export async function runRoleSession(params) {
     const { binding, config, effort, systemPrompt, userPrompt, warmMessages, registry, workspaceCwd, fileState, signal, maxSteps = 20, idleTimeoutMs = 90_000, suppressRawTextStream = false, shouldStopAfterToolBatch, onStepCheckpoint, onMessagesUpdated, onToolOutput, onBeforeFileMutate, onLog, onUsage, } = params;
     const llmRunner = params.llmRunner ?? streamChatCompletion;
+    const turnCap = Math.min(maxSteps, ROLE_TURN_CAPS[params.role] ?? maxSteps);
+    const contextWindow = config.modelOverrides?.[binding.modelRef.key]?.contextWindow ??
+        config.modelOverrides?.[binding.modelRef.modelId]?.contextWindow ??
+        binding.provider.modelMetadata?.[binding.modelRef.modelId]?.contextWindow ?? 128_000;
     const resolvedPricing = resolveModelPricing({
         config,
         provider: binding.provider,
@@ -550,11 +584,15 @@ export async function runRoleSession(params) {
     let finalText = '';
     let aborted = false;
     let stepsExecuted = 0;
-    for (let step = 0; step < maxSteps; step++) {
+    for (let step = 0; step < turnCap; step++) {
         if (signal.aborted) {
             aborted = true;
             break;
         }
+        const compacted = compactRoleMessages(messages, contextWindow);
+        messages.splice(0, messages.length, ...compacted);
+        if (turnCap >= 2 && step === turnCap - 2)
+            messages.push({ role: 'system', content: `Harness notice: ${turnCap - step} turns remain. Finalize your handoff now, or emit a structured escalation identifying the missing input. Finish any edits and verification before the turn cap.` });
         const toolDefs = registry.listAll().map((t) => ({
             name: t.name,
             description: t.description,
@@ -716,7 +754,9 @@ export async function runRoleSession(params) {
             res.usage.cacheWriteTokens +
             res.usage.outputTokens +
             res.usage.reasoningTokens;
-        const stepCost = calculateTurnCostUsd(res.usage, resolvedPricing).costUsd ?? 0;
+        const calculatedCost = calculateTurnCostUsd(res.usage, resolvedPricing).costUsd;
+        const stepCost = calculatedCost ?? 0;
+        usageAcc.hasUnknownCost = usageAcc.hasUnknownCost || calculatedCost === null;
         usageAcc.totalTokens += stepTokens;
         usageAcc.costUsd += stepCost;
         onUsage?.({ tokens: stepTokens, costUsd: stepCost });
@@ -880,7 +920,8 @@ export async function runStructuredJsonRole(params) {
         fileState: params.fileState,
         signal: params.signal,
         llmRunner: params.llmRunner,
-        maxSteps: params.maxSteps ?? 12,
+        // Reserve the last role-budget turn for a structured handoff repair.
+        maxSteps: Math.min(params.maxSteps ?? 12, Math.max(1, (ROLE_TURN_CAPS[params.role] ?? 13) - 1)),
         idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
         suppressRawTextStream: true,
         onLog: params.onLog,
@@ -925,6 +966,7 @@ export async function runStructuredJsonRole(params) {
         onUsage: params.onUsage,
     });
     const combinedUsage = {
+        hasUnknownCost: session.usage.hasUnknownCost || repairSession.usage.hasUnknownCost,
         calls: session.usage.calls + repairSession.usage.calls,
         inputTokens: session.usage.inputTokens + repairSession.usage.inputTokens,
         outputTokens: session.usage.outputTokens + repairSession.usage.outputTokens,

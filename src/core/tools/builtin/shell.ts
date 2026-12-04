@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { buildSandboxedSpawn } from '../../sandbox.js';
-import { resolveToolPath, toDisplayRelPath } from '../paths.js';
+import { resolveToolPath, toDisplayRelPath, normalizePathForCompare } from '../paths.js';
 import {
   detectBlockedInteractiveCommand,
   isReadOnlyShellCommand,
@@ -94,6 +94,12 @@ export const shellTool: ToolDefinition = {
   },
   execute: async (input, ctx) => {
     const command = String(input.command ?? '').trim();
+    if (ctx.sessionId.startsWith('orch_') &&
+        /\bpip(?:3)?\s+install\s+(?:[^;&|\n]*\s)?(?:-e|--editable)(?:\s+|=)\.(?:\s|$|[;&|])/i.test(command) &&
+        normalizePathForCompare(resolveToolPath(String(input.cwd ?? '.'), ctx.workspaceCwd)) === normalizePathForCompare(ctx.workspaceCwd)) {
+      return { output: 'Run packaging/import checks in a temporary directory or ephemeral wheel build with PYTHONPATH; editable installs in the workspace root generate artifacts.',
+        isError: true, activityTitle: 'Packaging check requires temporary directory' };
+    }
     const rawTimeout =
       typeof input.timeout_ms === 'number' ? Math.trunc(input.timeout_ms) : DEFAULT_TIMEOUT_MS;
     const timeoutMs = Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, rawTimeout));

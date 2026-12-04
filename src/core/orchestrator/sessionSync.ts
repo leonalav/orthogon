@@ -422,8 +422,11 @@ const RESUME_FOLLOWUP_RE =
 export function classifyOrchestratorFollowUp(params: {
   input: string;
   latestRun: AgentRunState | null;
-}): { kind: 'resume_run'; runId: string } | { kind: 'new_continuation_run'; goal: string } {
+}): { kind: 'resume_run'; runId: string; userReply?: string } | { kind: 'new_continuation_run'; goal: string } {
   const trimmed = params.input.trim();
+  if (params.latestRun?.fsm_state === 'BLOCKED_NEEDS_USER' && !/^\/(?:cancel|new)\b/i.test(trimmed)) {
+    return { kind: 'resume_run', runId: params.latestRun.run_id, userReply: trimmed };
+  }
   const normalized = trimmed.toLowerCase().replace(/[.!?,;:]+$/g, '').trim();
   if (
     params.latestRun &&

@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { LlmRunner } from '../agent.js';
 import type { OrthogonalisConfig } from '../config.js';
 import type { EffortLevel } from '../effort.js';
 import { type LlmMessage, ProviderStreamError } from '../llm.js';
 import { FileStateCache } from '../tools/fileState.js';
-import { classifyVerifierTier } from './autoclassify.js';
+import { classifyVerifierTier, needsDependencyResearch, planningComplexity, isTestOrDocPath } from './autoclassify.js';
 import { evaluateCircuitBreaker, hashErrorSignature } from './circuitBreaker.js';
 import { type ResolvedModelBinding, validateModeModelConfig } from './configGate.js';
 import {
@@ -50,6 +52,8 @@ import {
   type ExplorerOutput,
   type FsmState,
   type OrchestratorPlanPayload,
+  type OrchestratorDecision,
+  validateOrchestratorDecision,
   type PhaseAttemptRecord,
   type PhaseState,
   type PlanReviewerOutput,
@@ -89,7 +93,15 @@ import {
   computePhaseDiff,
   inspectWorkspaceVcs,
   normalizeRepoPath,
+  verifyBaselineHashes,
+  captureBaselineHashes,
+  containsUnimplementedStub,
+  isContractPath,
+  isLegacyTestPath,
+  freezeContractHashes,
+  captureExternalBaselineHashes,
 } from './workspaceGuard.js';
+import { collectWorkspaceEnv, workspaceEnvHeader } from './workspaceSnapshot.js';
 
 export type PlanApprovalDecision =
   | { action: 'approve' }
@@ -129,6 +141,8 @@ export interface RunAgentEngineParams {
 }
 
 export interface ResumeAgentRunParams {
+  conversationContext?: string;
+  userReply?: string;
   runId: string;
   config: OrthogonalisConfig;
   workspaceCwd: string;
@@ -211,6 +225,14 @@ export function isTransientUpstreamError(err: unknown): boolean {
   );
 }
 
+export function isEmptyWorkspaceDigest(digest: string): boolean {
+  return digest.trim() === '(empty workspace — greenfield directory)';
+}
+
+export function shouldSkipInitialResearcher(userGoal: string, manifestDependencies: string[] = []): boolean {
+  return !needsDependencyResearch(userGoal, manifestDependencies);
+}
+
 function addTelemetry(
   state: AgentRunState,
   role: string,
@@ -225,7 +247,12 @@ function addTelemetry(
   };
   return {
     ...state,
+    circuit_breaker: {
+      ...state.circuit_breaker,
+      current_steps: state.circuit_breaker.current_steps + usage.calls,
+    },
     telemetry: {
+      has_unknown_cost: state.telemetry.has_unknown_cost || usage.hasUnknownCost,
       by_role: {
         ...state.telemetry.by_role,
         [role]: {
@@ -241,12 +268,60 @@ function addTelemetry(
   };
 }
 
-function totalTokensFromTelemetry(state: AgentRunState): number {
+export function totalTokensFromTelemetry(state: AgentRunState): number {
   let total = 0;
   for (const r of Object.values(state.telemetry.by_role)) {
     total += r.input_tokens + r.output_tokens + r.cached_input_tokens;
   }
   return total;
+}
+
+/**
+ * Extracts prior blocking defects and base checkpoint ref from the active retry cycle.
+ * Returns empty priorDefects when `local_retry_count <= 0` (attempt 1 or after Orchestrator replan).
+ */
+export function extractRetryBlockingDefects(phase: PhaseState): {
+  attemptNumber: number;
+  priorDefects: VerifierDefect[];
+  priorAttemptRef: string | null;
+} {
+  const attemptNumber = phase.attempt_history.length + 1;
+  if (phase.local_retry_count <= 0) {
+    return { attemptNumber, priorDefects: [], priorAttemptRef: null };
+  }
+  const cycleRecords = phase.attempt_history.slice(-phase.local_retry_count);
+  for (let i = cycleRecords.length - 1; i >= 0; i--) {
+    const rec = cycleRecords[i];
+    if (rec.blocking_defects && rec.blocking_defects.length > 0) {
+      return {
+        attemptNumber,
+        priorDefects: rec.blocking_defects,
+        priorAttemptRef: rec.attempt_ref ?? null,
+      };
+    }
+  }
+  return { attemptNumber, priorDefects: [], priorAttemptRef: null };
+}
+
+/**
+ * A null prior list denotes an initial audit. Locked retries may block only on a
+ * finding with a prior ID/file or an explicitly identified fix regression.
+ */
+export function filterEffectiveBlockingDefects(
+  defects: VerifierDefect[],
+  priorBlockingDefects: VerifierDefect[] | null,
+): VerifierDefect[] {
+  const findingFile = (location: string): string =>
+    normalizeRepoPath(location.trim().replace(/:\d+(?::\d+)?(?:-\d+)?$/, ''));
+  return defects.filter((d) => {
+    if (d.severity !== 'blocking') return false;
+    if (priorBlockingDefects === null) return true;
+    if (d.retry_basis === 'new_advisory') return false;
+    if (d.retry_basis === 'fix_regression') return true;
+    return priorBlockingDefects.some(
+      (prior) => prior.id === d.id && findingFile(prior.location) === findingFile(d.location),
+    );
+  });
 }
 
 function buildPhasesFromPlan(
@@ -266,10 +341,11 @@ function buildPhasesFromPlan(
       phase_id: spec.phase_id,
       index: idx,
       title: spec.title,
+      kind: spec.kind,
       is_phase_zero: spec.is_phase_zero,
       status: 'pending',
       depends_on: [...spec.depends_on],
-      owned_paths: spec.owned_paths.map(normalizeRepoPath),
+      owned_paths: spec.owned_paths.map((p) => normalizeRepoPath(p)),
       spec_summary: spec.spec_summary,
       acceptance_criteria: [...spec.acceptance_criteria],
       deterministic_checks: [...spec.deterministic_checks],
@@ -306,9 +382,12 @@ function toPlanPayloadFromState(state: AgentRunState): OrchestratorPlanPayload {
     execution_strategy: state.execution_strategy,
     rationale: 'Loaded from persisted PLAN.md / state.json.',
     locked_contract_paths: [...state.workspace.locked_contract_paths],
+    scaffolded_paths: state.workspace.scaffolded_paths,
+    authorized_test_edits: state.workspace.authorized_test_edits,
     phases: state.phases.map((p) => ({
       phase_id: p.phase_id,
       title: p.title,
+      kind: p.kind,
       is_phase_zero: p.is_phase_zero,
       depends_on: [...p.depends_on],
       owned_paths: [...p.owned_paths],
@@ -354,6 +433,7 @@ export async function runAgentEngine(
     created_at: now,
     updated_at: now,
     user_goal: params.userGoal,
+    conversation_context: params.conversationContext,
     auto_approve: Boolean(params.autoApprove),
     sizing_tier: params.mode === 'plan' ? 'small' : 'unclassified',
     execution_strategy: params.mode === 'plan' ? 'per_plan' : 'per_phase',
@@ -395,7 +475,7 @@ export async function runAgentEngine(
       current_steps: 0,
       max_replan_cycles: params.maxReplanCycles ?? 3,
       current_replan_cycles: 0,
-      max_token_budget: params.maxTokenBudget ?? null,
+      max_token_budget: params.maxTokenBudget !== undefined ? params.maxTokenBudget : 1_500_000,
       tripped: false,
       trip_reason: null,
     },
@@ -456,21 +536,27 @@ export async function resumeAgentRun(
 
   let resumedState: AgentRunState = {
     ...loaded,
+    conversation_context: params.conversationContext ?? loaded.conversation_context,
+    ...(params.userReply ? { ownerResolution: params.userReply, blockerSignatures: [] } : {}),
     workspace: {
       ...loaded.workspace,
       workspace_tree_digest_path: treeDigest.path,
     },
   };
+  if (loaded.fsm_state === 'BLOCKED_NEEDS_USER' && !params.userReply?.trim()) return loaded;
   if (
     resumedState.fsm_state === 'ABORTED' ||
     resumedState.fsm_state === 'FAILED' ||
     resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
   ) {
     const needsDiscovery =
-      (resumedState.discovery.explorer_artifacts.length === 0 && Boolean(validation.resolved.explorer)) ||
+      (resumedState.discovery.explorer_artifacts.length === 0 &&
+        Boolean(validation.resolved.explorer) &&
+        !isEmptyWorkspaceDigest(treeDigest.digest)) ||
       (resumedState.mode === 'orchestrator' &&
         resumedState.discovery.researcher_artifacts.length === 0 &&
-        Boolean(validation.resolved.researcher));
+        Boolean(validation.resolved.researcher) &&
+        !shouldSkipInitialResearcher(resumedState.user_goal));
 
     if (resumedState.phases.length > 0 && resumedState.plan.user_approved) {
       const allDone = resumedState.phases.every(
@@ -497,6 +583,18 @@ export async function resumeAgentRun(
         ...resumedState,
         fsm_state: nextFsm,
         phases: resetPhases,
+        ...(nextFsm === 'INTEGRATION_VERIFYING'
+          ? {
+              integration_verification: {
+                ...resumedState.integration_verification,
+                status: 'pending' as const,
+                // Continuing an interrupted repair must retain its verification lock.
+                ...(resumedState.integration_verification.status === 'failed'
+                  ? { retries: 0, blocking_defects: [], attempt_ref: null, last_report_path: null }
+                  : {}),
+              },
+            }
+          : {}),
         ...(resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
           ? {
               circuit_breaker: {
@@ -534,6 +632,7 @@ export async function resumeAgentRun(
     eventBus: params.eventBus ?? new OrchestratorEventBus(),
     llmRunner: params.llmRunner,
     sessionId: params.sessionId ?? existingCp?.sessionId,
+    conversationContext: params.conversationContext ?? loaded.conversation_context,
     onBeforeFileMutate: params.onBeforeFileMutate,
     onApprovePlan: params.onApprovePlan,
     onStatusLog: params.onStatusLog,
@@ -575,16 +674,92 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
   const workspaceCwd = ctx.state.workspace.root_path;
   const fileState = new FileStateCache(120);
   let state = ctx.state;
+  const workspaceEnv = await collectWorkspaceEnv(workspaceCwd);
+  await captureBaselineHashes(workspaceCwd, runDir);
+  state = saveRunState(runDir, { ...state, workspace: { ...state.workspace, workspaceEnv } });
+  const environmentHeader = workspaceEnvHeader(workspaceEnv);
+  const baselineFiles: Record<string, string> = JSON.parse(fs.readFileSync(path.join(runDir, 'baseline_hashes.json'), 'utf8')).files;
+  const normalizePlan = (plan: OrchestratorPlanPayload): OrchestratorPlanPayload => {
+    const internalLocks: string[] = [];
+    const externalLocks: string[] = [];
+    for (const p of plan.locked_contract_paths) {
+      try { internalLocks.push(normalizeRepoPath(p, workspaceCwd)); }
+      catch (error) {
+        if (!path.isAbsolute(p)) throw error;
+        externalLocks.push(p);
+      }
+    }
+    captureExternalBaselineHashes(runDir, externalLocks);
+    return {
+      ...plan,
+      locked_contract_paths: internalLocks.filter((p) =>
+        !containsUnimplementedStub(workspaceCwd, p) || Object.hasOwn(baselineFiles, p)),
+      scaffolded_paths: [
+        ...(plan.scaffolded_paths ?? []).map((s) => ({ ...s, path: normalizeRepoPath(s.path, workspaceCwd) })),
+        ...internalLocks
+          .filter((p) => containsUnimplementedStub(workspaceCwd, p) && !Object.hasOwn(baselineFiles, p))
+          .map((p) => ({ path: p, owner_phase_id: [...plan.phases].reverse().find((ph) => ph.owned_paths
+            .some((f) => normalizeRepoPath(f, workspaceCwd) === p))?.phase_id ?? plan.phases[0].phase_id })),
+      ],
+      authorized_test_edits: (plan.authorized_test_edits ?? []).map((p) => normalizeRepoPath(p, workspaceCwd)),
+      phases: plan.phases.map((p) => ({ ...p, owned_paths: p.owned_paths.map((f) => normalizeRepoPath(f, workspaceCwd)) })),
+    };
+  };
+  const provenanceFailures = () => verifyBaselineHashes(workspaceCwd, runDir, {
+    protectLegacyTests: /backward|compatib|legacy|preserv|existing.{0,30}test|unmodified|unchanged|do not (?:modify|change).{0,20}test|\bv[1-4]\b/i.test(state.user_goal),
+    authorizedTestEdits: state.workspace.authorized_test_edits,
+    frozenPaths: state.workspace.locked_contract_paths.filter((p) => !unlockedContracts.has(p)),
+  });
+  const guardedChecks = (commands: string[]) => commands.map((command) =>
+    !workspaceEnv.isGitRepo && /(?:^|[\s;&|])git(?:\s|$)/i.test(command)
+      ? `node -e "console.error('NON_GIT_GATE: Git commands are forbidden; use baseline SHA-256 provenance');process.exit(1)"`
+      : command);
+  const workspaceChecks = (commands: string[]): string[] => {
+    const inferred: string[] = [];
+    if (fs.existsSync(path.join(workspaceCwd, 'pyproject.toml'))) {
+      const targets = fs.readdirSync(workspaceCwd, { withFileTypes: true })
+        .filter((e) => /^[\w.-]+$/.test(e.name) && ((e.isFile() && e.name.endsWith('.py')) ||
+          (e.isDirectory() && fs.existsSync(path.join(workspaceCwd, e.name, '__init__.py')))))
+        .map((e) => e.name);
+      if (targets.length && !commands.some((c) => /compileall/.test(c))) inferred.push(`python -m compileall -q ${targets.join(' ')}`);
+      if (fs.existsSync(path.join(workspaceCwd, 'tests')) && !commands.some((c) => /pytest/.test(c))) inferred.push('python -m pytest -q');
+      for (const target of targets) if (fs.existsSync(path.join(workspaceCwd, target, '__main__.py')) &&
+          !commands.some((c) => c.includes('--help'))) inferred.push(`python -m ${target} --help`);
+    }
+    return guardedChecks([...inferred, ...commands]);
+  };
+  const hasSourceOrTestChanges = (diff: { changedFiles: string[]; changedLines: number }): boolean =>
+    diff.changedLines > 0 && diff.changedFiles.some((p) => isLegacyTestPath(p) ||
+      (!isTestOrDocPath(p) && /\.(?:[cm]?[jt]sx?|py|rs|go|java|c|cc|cpp|h|cs|rb|php|swift|kt|sql|sh|ps1|json|toml|ya?ml|html|css|scss)$/i.test(p)));
   let treeDigest = ctx.initialTreeDigest;
   let latestPlanPayload: OrchestratorPlanPayload | null =
     state.phases.length > 0 ? toPlanPayloadFromState(state) : null;
   let pendingRevisionFeedback: string[] = [];
-  const unlockedContracts = new Set<string>();
+  const unlockedContracts = new Set<string>(state.workspace.unlocked_contract_paths ?? []);
   const warmCoderSessions = new Map<string, LlmMessage[]>();
 
   const rootRole: TreeNodeRole = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';
   const coderRole: TreeNodeRole = state.mode === 'orchestrator' ? 'coder' : 'executor';
   let activeAgentRole: TreeNodeRole = rootRole;
+
+  const blockForOwner = (question: string, missingInputs: string[] = [question]): AgentRunState => {
+    state = saveRunState(runDir, { ...state, userQuestion: question, missingInputs,
+      phases: state.phases.map((p) => p.phase_id === state.active_phase_id &&
+        p.status !== 'verified' && p.status !== 'skipped' ? { ...p, status: 'blocked' } : p) });
+    state = emitTransition('BLOCKED_NEEDS_USER');
+    eventBus.emit({ type: 'run_finished', fsmState: 'BLOCKED_NEEDS_USER', summary: question });
+    return state;
+  };
+  const refreezeVerifiedPhase = (phase: PhaseState) => {
+    const refrozen = [...unlockedContracts].filter((p) => phase.owned_paths.includes(p) &&
+      !state.phases.some((other) => other.phase_id !== phase.phase_id &&
+        other.status !== 'verified' && other.status !== 'skipped' && other.owned_paths.includes(p)));
+    if (!refrozen.length) return;
+    freezeContractHashes(workspaceCwd, runDir, refrozen);
+    for (const p of refrozen) unlockedContracts.delete(p);
+    state = saveRunState(runDir, { ...state, workspace: { ...state.workspace,
+      unlocked_contract_paths: [...unlockedContracts] } });
+  };
 
   eventBus.emit({
     type: 'run_started',
@@ -652,6 +827,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     aborted: boolean;
   }> => {
     const explorerBinding = resolvedModels.explorer;
+    if (workspaceEnv.isGreenfield) return { artifactPath: '', content: environmentHeader, aborted: false };
     if (!explorerBinding) {
       return { artifactPath: '', content: '', aborted: false };
     }
@@ -671,7 +847,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       config,
       effort,
       systemPrompt: EXPLORER_SYSTEM_PROMPT,
-      userPrompt: `## Discovery Query\n${query}\n\nKeep discovery concise (<= 6 tool steps) and emit your JSON report promptly.\n\n## Workspace Tree Digest\n${treeDigest}`,
+      userPrompt: `${environmentHeader}\n## Discovery Query\n${query}\n\nKeep discovery concise and emit your JSON report promptly.\n\n## Workspace Tree Digest\n${treeDigest}`,
       registry: createExplorerRegistry(),
       workspaceCwd,
       fileState,
@@ -739,6 +915,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     aborted: boolean;
   }> => {
     const researcherBinding = resolvedModels.researcher;
+    if (shouldSkipInitialResearcher(topic, workspaceEnv.thirdPartyDependencies)) {
+      return { artifactPath: '', content: '(No external dependency research required.)', aborted: false };
+    }
     if (!researcherBinding) {
       return { artifactPath: '', content: '', aborted: false };
     }
@@ -758,7 +937,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       config,
       effort,
       systemPrompt: RESEARCHER_SYSTEM_PROMPT,
-      userPrompt: `Verify only the essential dependencies, versions, and API signatures needed for:\n${topic}\n\nKeep research concise (<= 5 tool steps) and return your JSON report promptly.`,
+      userPrompt: `External manifest dependencies: ${workspaceEnv.thirdPartyDependencies.join(', ') || '(none)'}.\nVerify only external or unfamiliar dependencies relevant to:\n${topic}\n\nSkip Python standard-library and Node built-in documentation. Do not research unchanged known APIs such as sqlite3, argparse, or zoneinfo. Finalize the JSON report within the role budget.`,
       registry: createResearcherRegistry(),
       workspaceCwd,
       fileState,
@@ -837,6 +1016,32 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     return state;
   };
 
+  const checkBudgetBreaker = (): boolean => {
+    const breaker = evaluateCircuitBreaker({
+      breaker: state.circuit_breaker,
+      attemptHistory: [],
+      diffSha256: '',
+      errorSignatureSha256: null,
+      totalTokensUsed: totalTokensFromTelemetry(state),
+    });
+    if (!breaker.tripped) return false;
+    state = saveRunState(runDir, {
+      ...state,
+      circuit_breaker: {
+        ...state.circuit_breaker,
+        tripped: true,
+        trip_reason: breaker.detail,
+      },
+    });
+    state = emitTransition('BLOCKED_NEEDS_USER');
+    eventBus.emit({
+      type: 'run_finished',
+      fsmState: 'BLOCKED_NEEDS_USER',
+      summary: breaker.detail ?? 'Circuit breaker tripped.',
+    });
+    return true;
+  };
+
   try {
     // ------------------------------------------------------------------
     // 1. DISCOVERY (Parallel Explorer + Researcher when both configured)
@@ -856,9 +1061,31 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         currentAction: 'Running discovery agents…',
       });
 
+      const skipEmptyExplorer = workspaceEnv.isGreenfield;
+      const skipStdlibResearcher = shouldSkipInitialResearcher(state.user_goal, workspaceEnv.thirdPartyDependencies);
+      if (skipEmptyExplorer && resolvedModels.explorer) {
+        eventBus.emit({
+          type: 'node_status',
+          role: 'explorer',
+          status: 'skipped',
+          detail: 'empty workspace',
+        });
+      }
+      if (skipStdlibResearcher && state.mode === 'orchestrator' && resolvedModels.researcher) {
+        eventBus.emit({
+          type: 'node_status',
+          role: 'researcher',
+          status: 'skipped',
+          detail: 'stdlib only',
+        });
+      }
+
       const needExplorer =
-        state.discovery.explorer_artifacts.length === 0 && Boolean(resolvedModels.explorer);
+        !skipEmptyExplorer &&
+        state.discovery.explorer_artifacts.length === 0 &&
+        Boolean(resolvedModels.explorer);
       const needResearcher =
+        !skipStdlibResearcher &&
         state.mode === 'orchestrator' &&
         state.discovery.researcher_artifacts.length === 0 &&
         Boolean(resolvedModels.researcher);
@@ -924,7 +1151,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         setEdge(null);
 
         let submittedPlan: OrchestratorPlanPayload | null = null;
+        let submittedDecision: OrchestratorDecision | null = null;
         const registry = createOrchestratorRegistry({
+          workspaceRoot: workspaceCwd,
+          onDecision: (d) => { submittedDecision = d; },
           onDispatchExplorer: resolvedModels.explorer
             ? async (q) => {
                 const exp = await runExplorerPass(
@@ -950,13 +1180,13 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         });
 
         const artifacts = loadDiscoveryArtifacts();
-        const userMsg = buildOrchestratorPlanningUserMessage({
+        const userMsg = environmentHeader + '\n' + buildOrchestratorPlanningUserMessage({
           userGoal: state.user_goal,
           workspaceDigest: treeDigest,
           explorerArtifacts: artifacts.explorer,
           researcherArtifacts: artifacts.researcher,
           priorFeedback: pendingRevisionFeedback,
-          conversationContext,
+          conversationContext: [conversationContext, state.ownerResolution ? `Owner resolution: ${state.ownerResolution}` : ''].filter(Boolean).join('\n'),
         });
 
         const session = await runRoleSession({
@@ -973,7 +1203,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           signal,
           llmRunner,
           maxSteps: 14,
-          shouldStopAfterToolBatch: () => submittedPlan !== null,
+          shouldStopAfterToolBatch: () => submittedPlan !== null || submittedDecision !== null,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: rootRole, status: 'active', logLine: l }),
           onUsage: (d) =>
@@ -988,11 +1218,20 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
 
         recordUsage(plannerKey, rootRole, session.usage);
         if (session.aborted) return handleAbort();
+        const initialDecision = submittedDecision ?? (() => {
+          const parsed = extractJsonFromText(session.finalText);
+          const checked = parsed.ok ? validateOrchestratorDecision(parsed.value, { workspaceRoot: workspaceCwd }) : null;
+          return checked?.ok ? checked.value : null;
+        })();
+        if (initialDecision?.nextAction === 'block_needs_user') {
+          return blockForOwner(initialDecision.userQuestion, initialDecision.missingInputs);
+        }
+        if (initialDecision?.nextAction === 'replan') submittedPlan = initialDecision.plan;
 
         if (!submittedPlan) {
           const parsed = extractJsonFromText(session.finalText);
           if (parsed.ok) {
-            const checked = validateOrchestratorPlanPayload(parsed.value);
+            const checked = validateOrchestratorPlanPayload(parsed.value, { workspaceRoot: workspaceCwd });
             if (checked.ok) submittedPlan = checked.value;
           }
         }
@@ -1011,7 +1250,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             workspaceCwd,
             fileState,
             signal,
-            validator: validateOrchestratorPlanPayload,
+            validator: (value) => validateOrchestratorPlanPayload(value, { workspaceRoot: workspaceCwd }),
             llmRunner,
             maxSteps: 1,
           });
@@ -1045,7 +1284,16 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           };
         }
 
+        submittedPlan = normalizePlan(submittedPlan);
+        if (state.mode === 'orchestrator') {
+          const complexity = planningComplexity(state.user_goal, workspaceEnv.largeModules);
+          const rank = { small: 0, medium: 1, large: 2 };
+          if (rank[complexity.minimumTier] > rank[submittedPlan.sizing_tier]) {
+            submittedPlan = { ...submittedPlan, sizing_tier: complexity.minimumTier };
+          }
+        }
         latestPlanPayload = submittedPlan;
+        freezeContractHashes(workspaceCwd, runDir, submittedPlan.locked_contract_paths);
         pendingRevisionFeedback = [];
         const phases = buildPhasesFromPlan(submittedPlan, state.mode);
         const integrationRequired =
@@ -1059,7 +1307,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           execution_strategy: submittedPlan.execution_strategy,
           workspace: {
             ...state.workspace,
-            locked_contract_paths: submittedPlan.locked_contract_paths.map(normalizeRepoPath),
+            locked_contract_paths: submittedPlan.locked_contract_paths.map((p) => normalizeRepoPath(p)),
+            scaffolded_paths: submittedPlan.scaffolded_paths,
+            authorized_test_edits: submittedPlan.authorized_test_edits,
           },
           plan: {
             ...state.plan,
@@ -1132,7 +1382,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           config,
           effort,
           systemPrompt: PLAN_REVIEWER_SYSTEM_PROMPT,
-          userPrompt: buildPlanReviewerUserMessage({
+          userPrompt: environmentHeader + `\n## Measured Workspace Inventory\n${treeDigest}\n` +
+            `## Measured SHA-256 Provenance Manifest\n${JSON.stringify({ path: path.relative(workspaceCwd, path.join(runDir, 'baseline_hashes.json')).replace(/\\/g, '/'), files: baselineFiles })}\n` +
+            buildPlanReviewerUserMessage({
             userGoal: state.user_goal,
             explorerArtifacts: artifacts.explorer,
             researcherArtifacts: artifacts.researcher,
@@ -1366,7 +1618,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         warmCoderSessions.set(coderSessionKey, warmMessages);
       }
 
-      let pendingCoderPrompt = buildCoderPhaseUserMessage({
+      let pendingCoderPrompt = environmentHeader + '\n' + buildCoderPhaseUserMessage({
         userGoal: state.user_goal,
         phase,
         planMarkdown: readPlanMarkdown(runDir),
@@ -1412,6 +1664,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
       }
 
+      if (state.ownerResolution) pendingCoderPrompt += `\n\n## Owner Resolution\n${state.ownerResolution}`;
       let phaseFinished = false;
       let skipCoderForVerifierResume = resumingVerifier;
       while (!phaseFinished) {
@@ -1431,15 +1684,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             logLine: `◌ Resuming verification directly on Verifier for ${phase.phase_id}`,
           });
         } else {
+          if (checkBudgetBreaker()) return state;
           activeAgentRole = coderRole;
-          // Increment step counter before Coder turn
-          state = saveRunState(runDir, {
-            ...state,
-            circuit_breaker: {
-              ...state.circuit_breaker,
-              current_steps: state.circuit_breaker.current_steps + 1,
-            },
-          });
 
           setEdge(
             {
@@ -1469,6 +1715,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               escalatedPayload = e;
             },
           });
+          if (phase.kind === 'read_only') {
+            const allowed = new Set([...createExplorerRegistry().listAll().map((tool) => tool.name), 'pass_over', 'escalate_blocker']);
+            for (const tool of coderRegistry.listAll()) if (!allowed.has(tool.name)) coderRegistry.unregister(tool.name);
+          }
 
           const recentCheckpointActions: string[] = [];
           const coderRes = await runRoleSession({
@@ -1526,8 +1776,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           if (coderRes.aborted) return handleAbort();
         }
 
-        // Compute ground-truth diff regardless of Coder self-report
-        const diff = await computePhaseDiff(
+        // Compute pre-check diff for escalation / locked contract guard BEFORE running checks
+        const preCheckDiff = await computePhaseDiff(
           workspaceCwd,
           runDir,
           state.workspace.vcs_mode,
@@ -1540,9 +1790,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           const attemptRec: PhaseAttemptRecord = {
             attempt: phase.attempt_history.length + 1,
             timestamp: new Date().toISOString(),
-            diff_sha256: diff.diffSha256,
-            changed_files: diff.changedFiles,
-            changed_lines: diff.changedLines,
+            diff_sha256: preCheckDiff.diffSha256,
+            changed_files: preCheckDiff.changedFiles,
+            changed_lines: preCheckDiff.changedLines,
+            lines_added: preCheckDiff.linesAdded, lines_deleted: preCheckDiff.linesDeleted,
             deterministic_passed: false,
             error_signature_sha256: hashErrorSignature(esc.reason),
             verifier_tier: 'skipped',
@@ -1580,7 +1831,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         const contractViolations = phase.is_phase_zero
           ? []
           : checkLockedContractViolations(
-              diff.changedFiles,
+              preCheckDiff.changedFiles,
               state.workspace.locked_contract_paths,
               unlockedContracts,
             );
@@ -1589,9 +1840,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           const attemptRec: PhaseAttemptRecord = {
             attempt: phase.attempt_history.length + 1,
             timestamp: new Date().toISOString(),
-            diff_sha256: diff.diffSha256,
-            changed_files: diff.changedFiles,
-            changed_lines: diff.changedLines,
+            diff_sha256: preCheckDiff.diffSha256,
+            changed_files: preCheckDiff.changedFiles,
+            changed_lines: preCheckDiff.changedLines,
+            lines_added: preCheckDiff.linesAdded, lines_deleted: preCheckDiff.linesDeleted,
             locked_contract_violated: true,
             deterministic_passed: false,
             error_signature_sha256: hashErrorSignature(reason),
@@ -1632,8 +1884,19 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           activePhaseTitle: phase.title,
         });
 
-        const detOutputs = await runDeterministicChecks(
-          phase.deterministic_checks,
+        const noOp = phase.kind === 'mutation' &&
+          !hasSourceOrTestChanges(preCheckDiff);
+        const baselineViolations = provenanceFailures();
+        const guardFailures = [
+          ...(noOp ? ['NO_OP_PHASE: mutation phases must produce source or test changes; use kind=read_only for audits.'] : []),
+          ...baselineViolations.map((p) => `LEGACY_MUTATION: unauthorized test/contract edit: ${p}\n${preCheckDiff.diffText
+            .split(/(?=^diff --git |^--- )/m).filter((chunk) => chunk.includes(p)).join('\n').slice(0, 8000)}`),
+        ];
+        const detOutputs = guardFailures.length ? guardFailures.map((failure) => ({
+          command: failure.split(':')[0], exitCode: 1, stdout: '', stderr: failure,
+          passed: false, durationMs: 0, aborted: false,
+        })) : await runDeterministicChecks(
+          workspaceChecks(phase.deterministic_checks),
           workspaceCwd,
           signal,
         );
@@ -1661,7 +1924,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           const breaker = evaluateCircuitBreaker({
             breaker: state.circuit_breaker,
             attemptHistory: phase.attempt_history,
-            diffSha256: diff.diffSha256,
+            diffSha256: preCheckDiff.diffSha256,
             errorSignatureSha256: errSig,
             totalTokensUsed: totalTokensFromTelemetry(state),
           });
@@ -1669,15 +1932,22 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           const attemptRec: PhaseAttemptRecord = {
             attempt: phase.attempt_history.length + 1,
             timestamp: new Date().toISOString(),
-            diff_sha256: diff.diffSha256,
-            changed_files: diff.changedFiles,
-            changed_lines: diff.changedLines,
+            diff_sha256: preCheckDiff.diffSha256,
+            changed_files: preCheckDiff.changedFiles,
+            changed_lines: preCheckDiff.changedLines,
+            lines_added: preCheckDiff.linesAdded, lines_deleted: preCheckDiff.linesDeleted,
             deterministic_passed: false,
             error_signature_sha256: errSig,
             verifier_tier: 'skipped',
             verifier_verdict: breaker.tripped ? 'CIRCUIT_BREAKER' : 'LOCAL_FAIL',
             summary: detFailed.map((f) => `${f.command}: exit ${f.exitCode}`).join('; '),
           };
+
+          const detFailureDetails = detFailed.map((f) => ({
+            command: f.command,
+            exitCode: f.exitCode,
+            output: `${f.stdout}\n${f.stderr}`.trim(),
+          }));
 
           if (breaker.tripped || phase.local_retry_count >= phase.max_local_retries) {
             state = saveRunState(runDir, {
@@ -1699,6 +1969,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               affectedContracts: [],
               suggestedChange: 'Inspect failing deterministic checks and adjust plan or contracts.',
               phase,
+              deterministicFailures: detFailureDetails,
             });
             if (escResult === 'aborted') return handleAbort();
             if (escResult === 'blocked') return state;
@@ -1715,13 +1986,22 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           pendingCoderPrompt = buildCoderRetryUserMessage({
             attempt: phase.attempt_history.length + 1,
             defects: [],
-            deterministicFailures: detFailed.map((f) => ({
-              command: f.command,
-              exitCode: f.exitCode,
-              output: `${f.stdout}\n${f.stderr}`.trim(),
-            })),
+            deterministicFailures: detFailureDetails,
           });
           continue;
+        }
+
+        // Recompute ground-truth diff AFTER deterministic checks so side effects/cleanups are reflected
+        const diff = await computePhaseDiff(
+          workspaceCwd,
+          runDir,
+          state.workspace.vcs_mode,
+          phase.git_base_ref!,
+        );
+        // Gate side effects can remove a mutation or edit legacy tests after the first guard.
+        if ((phase.kind === 'mutation' && !hasSourceOrTestChanges(diff)) ||
+            provenanceFailures().length > 0) {
+          return blockForOwner('Deterministic gates removed the mutation or changed frozen tests/contracts. Inspect the gate side effects.');
         }
 
         // 3d. Deterministic Autoclassify Router
@@ -1735,9 +2015,12 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           retryCount: phase.local_retry_count,
           changedFiles: diff.changedFiles,
           changedLines: diff.changedLines,
+          productionChangedLines: diff.productionChangedLines,
           diffText: diff.diffText,
           lockedContractPaths: state.workspace.locked_contract_paths,
           deterministicPassed: detPassed,
+          mediumFirst: true,
+          priorMediumRejection: phase.attempt_history.some((a) => a.verifier_tier === 'medium' && a.verifier_verdict !== 'PASS'),
         });
 
         setEdge(
@@ -1762,6 +2045,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             diff_sha256: diff.diffSha256,
             changed_files: diff.changedFiles,
             changed_lines: diff.changedLines,
+            lines_added: diff.linesAdded, lines_deleted: diff.linesDeleted,
             deterministic_passed: true,
             error_signature_sha256: null,
             verifier_tier: 'skipped',
@@ -1777,6 +2061,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             attempt_history: [...phase.attempt_history, attemptRec],
           });
           warmCoderSessions.delete(coderSessionKey);
+
+          refreezeVerifiedPhase(phase);
           eventBus.emit({
             type: 'node_status',
             role: coderRole,
@@ -1835,7 +2121,25 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         });
 
         // STRICT FRESH CONTEXT: zero Coder history, harness-computed diff & outputs only
+        const retryCtx = extractRetryBlockingDefects(phase);
+        const isRetryLocked = retryCtx.priorDefects.length > 0;
+        let fixDiff: Awaited<ReturnType<typeof computePhaseDiff>> | null = null;
+        if (isRetryLocked && retryCtx.priorAttemptRef) {
+          try {
+            fixDiff = await computePhaseDiff(
+              workspaceCwd,
+              runDir,
+              state.workspace.vcs_mode,
+              retryCtx.priorAttemptRef,
+            );
+          } catch {
+            fixDiff = null;
+          }
+        }
+
         const verifierPrompt = buildVerifierUserMessage({
+          planMarkdown: readPlanMarkdown(runDir),
+          workspaceDigest: ctx.initialTreeDigest,
           verificationScope: 'PHASE',
           state,
           phase,
@@ -1851,6 +2155,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             stderr: o.stderr,
           })),
           coderNotes: (passOverPayload as CoderPassOverPayload | null)?.notes_for_verifier,
+          attemptNumber: retryCtx.attemptNumber,
+          priorBlockingDefects: retryCtx.priorDefects,
+          ...(fixDiff
+            ? {
+                fixDiffStat: fixDiff.statSummary,
+                fixDiffText: fixDiff.diffText,
+                fixDiffTruncated: fixDiff.truncated,
+              }
+            : {}),
         });
 
         const verRes = await runStructuredJsonRole<VerifierOutput>({
@@ -1866,7 +2179,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           signal,
           validator: validateVerifierOutput,
           llmRunner,
-          maxSteps: 10,
+          maxSteps: 5,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
           onUsage: (d) =>
@@ -1888,25 +2201,39 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
 
         const verdict = verRes.value;
-        if (verdict.verdict === 'PASS') {
+        const effectiveBlockingDefects = filterEffectiveBlockingDefects(
+          verdict.defects,
+          isRetryLocked ? retryCtx.priorDefects : null,
+        );
+        const hasBlockingDefect = effectiveBlockingDefects.length > 0;
+        const effectivePass =
+          !hasBlockingDefect && (verdict.verdict === 'PASS' || isRetryLocked || verdict.defects.length > 0);
+
+        if (effectivePass) {
           const verifiedRef = await captureCheckpoint(
             workspaceCwd,
             runDir,
             state.workspace.vcs_mode,
             `${phase.phase_id}_verified`,
+            signal,
           );
+          const warningCount = verdict.defects.length;
           const attemptRec: PhaseAttemptRecord = {
             attempt: phase.attempt_history.length + 1,
             timestamp: new Date().toISOString(),
             diff_sha256: diff.diffSha256,
             changed_files: diff.changedFiles,
             changed_lines: diff.changedLines,
+            lines_added: diff.linesAdded, lines_deleted: diff.linesDeleted,
             deterministic_passed: true,
             error_signature_sha256: null,
             verifier_tier: route.tier,
             verifier_routing_reasons: route.reasons,
             verifier_verdict: 'PASS',
-            summary: 'Verified cleanly',
+            summary:
+              warningCount > 0
+                ? `Verified cleanly (${warningCount} non-blocking advisory/warning(s))`
+                : 'Verified cleanly',
           };
           updatePhase({
             ...phase,
@@ -1917,15 +2244,27 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           });
           warmCoderSessions.delete(coderSessionKey);
 
-          if (phase.is_phase_zero && state.workspace.locked_contract_paths.length === 0) {
+          if (phase.is_phase_zero || state.workspace.scaffolded_paths?.some((p) => p.owner_phase_id === phase.phase_id)) {
+            const downstreamOwned = new Set(
+              state.phases
+                .filter((p) => p.phase_id !== phase.phase_id && p.status !== 'verified' && p.status !== 'skipped')
+                .flatMap((p) => p.owned_paths.map((p) => normalizeRepoPath(p))),
+            );
+            const safeLocks = [...(phase.is_phase_zero ? phase.owned_paths : []),
+              ...(state.workspace.scaffolded_paths ?? []).filter((p) => p.owner_phase_id === phase.phase_id).map((p) => p.path)]
+              .map((p) => normalizeRepoPath(p))
+              .filter((p) => !downstreamOwned.has(p) &&
+                !containsUnimplementedStub(workspaceCwd, p));
             state = saveRunState(runDir, {
               ...state,
               workspace: {
                 ...state.workspace,
-                locked_contract_paths: [...phase.owned_paths],
+                locked_contract_paths: [...new Set([...state.workspace.locked_contract_paths, ...safeLocks])],
               },
             });
+            freezeContractHashes(workspaceCwd, runDir, safeLocks);
           }
+          refreezeVerifiedPhase(phase);
 
           eventBus.emit({
             type: 'node_status',
@@ -1953,12 +2292,16 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             diff_sha256: diff.diffSha256,
             changed_files: diff.changedFiles,
             changed_lines: diff.changedLines,
+            lines_added: diff.linesAdded, lines_deleted: diff.linesDeleted,
             deterministic_passed: true,
             error_signature_sha256: hashErrorSignature(reason),
             verifier_tier: route.tier,
             verifier_routing_reasons: route.reasons,
             verifier_verdict: 'ARCHITECTURAL_FAIL',
             summary: reason,
+            ...(effectiveBlockingDefects.length > 0
+              ? { blocking_defects: effectiveBlockingDefects }
+              : {}),
           };
           updatePhase({
             ...phase,
@@ -1977,9 +2320,12 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             reason,
             affectedContracts: state.workspace.locked_contract_paths,
             suggestedChange:
+              effectiveBlockingDefects.map((d) => `${d.location}: ${d.required_fix}`).join('; ') ||
               verdict.defects.map((d) => `${d.location}: ${d.required_fix}`).join('; ') ||
               'Revise phase contracts and plan.',
             phase,
+            recentDefects:
+              effectiveBlockingDefects.length > 0 ? effectiveBlockingDefects : verdict.defects,
           });
           if (escResult === 'aborted') return handleAbort();
           if (escResult === 'blocked') return state;
@@ -1988,7 +2334,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
 
         // LOCAL_FAIL -> Circuit Breaker check + warm Coder retry
-        const defectText = verdict.defects
+        const retryDefects =
+          effectiveBlockingDefects.length > 0 ? effectiveBlockingDefects : verdict.defects;
+        const defectText = retryDefects
           .map((d) => `${d.category}:${d.location}:${d.description}`)
           .join('\n');
         const errSig = hashErrorSignature(defectText || 'LOCAL_FAIL');
@@ -2000,18 +2348,37 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           totalTokensUsed: totalTokensFromTelemetry(state),
         });
 
+        const attemptNum = phase.attempt_history.length + 1;
+        let attemptRef: string | null = null;
+        if (!breaker.tripped && phase.local_retry_count < phase.max_local_retries) {
+          try {
+            attemptRef = await captureCheckpoint(
+              workspaceCwd,
+              runDir,
+              state.workspace.vcs_mode,
+              `${phase.phase_id}_attempt_${attemptNum}`,
+              signal,
+            );
+          } catch {
+            attemptRef = null;
+          }
+        }
+
         const attemptRec: PhaseAttemptRecord = {
-          attempt: phase.attempt_history.length + 1,
+          attempt: attemptNum,
           timestamp: new Date().toISOString(),
           diff_sha256: diff.diffSha256,
           changed_files: diff.changedFiles,
           changed_lines: diff.changedLines,
+            lines_added: diff.linesAdded, lines_deleted: diff.linesDeleted,
           deterministic_passed: true,
           error_signature_sha256: errSig,
           verifier_tier: route.tier,
           verifier_routing_reasons: route.reasons,
           verifier_verdict: breaker.tripped ? 'CIRCUIT_BREAKER' : 'LOCAL_FAIL',
-          summary: `${verdict.defects.length} defect(s)`,
+          summary: `${retryDefects.length} defect(s)`,
+          blocking_defects: retryDefects,
+          attempt_ref: attemptRef,
         };
 
         if (breaker.tripped || phase.local_retry_count >= phase.max_local_retries) {
@@ -2039,8 +2406,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               `Local retry budget (${phase.max_local_retries}) exhausted on ${phase.phase_id}.`,
             affectedContracts: [],
             suggestedChange:
-              verdict.defects.map((d) => d.required_fix).join('; ') || 'Replan phase.',
+              retryDefects.map((d) => d.required_fix).join('; ') || 'Replan phase.',
             phase,
+            recentDefects: retryDefects,
           });
           if (escResult === 'aborted') return handleAbort();
           if (escResult === 'blocked') return state;
@@ -2063,10 +2431,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           type: 'node_status',
           role: 'verifier',
           status: 'retrying',
-          detail: `LOCAL_FAIL (${verdict.defects.length})`,
-          currentAction: `Returned ${verdict.defects.length} defect(s) to ${coderRole}`,
+          detail: `LOCAL_FAIL (${retryDefects.length})`,
+          currentAction: `Returned ${retryDefects.length} defect(s) to ${coderRole}`,
           logLine: `✕ Verification LOCAL_FAIL: ${
-            verdict.defects
+            retryDefects
               .slice(0, 3)
               .map((d) => `${d.id} [${d.location}] ${d.description}`)
               .join(' | ') || 'see defects'
@@ -2075,7 +2443,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
 
         pendingCoderPrompt = buildCoderRetryUserMessage({
           attempt: phase.attempt_history.length + 1,
-          defects: verdict.defects,
+          defects: retryDefects,
           deterministicFailures: [],
         });
       }
@@ -2087,15 +2455,58 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     if (state.integration_verification.required) {
       if (signal.aborted) return handleAbort();
 
-      while (true) {
+      let priorIntegrationDefects: VerifierDefect[] =
+        state.integration_verification.blocking_defects ?? [];
+      let priorIntegrationRef: string | null = state.integration_verification.attempt_ref ?? null;
+      if (
+        state.integration_verification.blocking_defects === undefined &&
+        state.integration_verification.retries > 0 &&
+        state.integration_verification.last_report_path
+      ) {
+        try {
+          const prevRaw = readArtifactText(
+            workspaceCwd,
+            state.integration_verification.last_report_path,
+          );
+          if (prevRaw) {
+            const parsedPrev = validateVerifierOutput(JSON.parse(prevRaw));
+            if (parsedPrev.ok) {
+              priorIntegrationDefects = parsedPrev.value.defects.filter(
+                (d) => d.severity === 'blocking',
+              );
+            }
+          }
+        } catch {
+          priorIntegrationDefects = [];
+        }
+      }
+
+      while (state.integration_verification.required) {
+        if (checkBudgetBreaker()) return state;
         emitTransition('INTEGRATION_VERIFYING');
         const intOutputs = await runDeterministicChecks(
-          state.integration_verification.commands,
+          workspaceChecks(state.integration_verification.commands),
           workspaceCwd,
           signal,
         );
         if (signal.aborted || intOutputs.some((o) => o.aborted)) {
           return handleAbort();
+        }
+        for (const p of provenanceFailures()) intOutputs.push({ command: 'LEGACY_MUTATION',
+          exitCode: 1, stdout: '', stderr: `Unauthorized test/contract edit: ${p}`,
+          passed: false, durationMs: 0, aborted: false });
+        const integrationFailure = intOutputs.filter((o) => !o.passed);
+        if (integrationFailure.length) {
+          const signature = hashErrorSignature(integrationFailure.map((o) =>
+            `${o.command} (exit ${o.exitCode})\n${o.stdout}\n${o.stderr}`).join('\n'));
+          const previousSignature = state.blockerSignatures?.at(-1);
+          state = saveRunState(runDir, { ...state,
+            integration_verification: { ...state.integration_verification,
+              deterministic_bounce_count: (state.integration_verification.deterministic_bounce_count ?? 0) + 1 },
+            blockerSignatures: [...(state.blockerSignatures ?? []), signature] });
+          if (previousSignature === signature) return blockForOwner('Repeated deterministic integration prerequisite: ' + integrationFailure.map((o) => o.stderr || o.command).join('\n'));
+        } else if (state.blockerSignatures?.length) {
+          state = saveRunState(runDir, { ...state, blockerSignatures: [] });
         }
 
         const fullDiff = await computePhaseDiff(
@@ -2104,6 +2515,22 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           state.workspace.vcs_mode,
           state.workspace.run_base_ref,
         );
+
+        const intRetryLocked =
+          state.integration_verification.retries > 0 && priorIntegrationDefects.length > 0;
+        let intFixDiff: Awaited<ReturnType<typeof computePhaseDiff>> | null = null;
+        if (intRetryLocked && priorIntegrationRef) {
+          try {
+            intFixDiff = await computePhaseDiff(
+              workspaceCwd,
+              runDir,
+              state.workspace.vcs_mode,
+              priorIntegrationRef,
+            );
+          } catch {
+            intFixDiff = null;
+          }
+        }
 
         const verifierHigh = getBinding('verifier_high');
         activeAgentRole = 'verifier';
@@ -2120,6 +2547,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         });
 
         const intPrompt = buildVerifierUserMessage({
+          planMarkdown: readPlanMarkdown(runDir),
+          workspaceDigest: ctx.initialTreeDigest,
           verificationScope: 'INTEGRATION',
           state,
           decisionsMarkdown: readDecisionsMarkdown(runDir),
@@ -2133,9 +2562,22 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             stdout: o.stdout,
             stderr: o.stderr,
           })),
+          attemptNumber: state.integration_verification.retries + 1,
+          priorBlockingDefects: priorIntegrationDefects,
+          ...(intFixDiff
+            ? {
+                fixDiffStat: intFixDiff.statSummary,
+                fixDiffText: intFixDiff.diffText,
+                fixDiffTruncated: intFixDiff.truncated,
+              }
+            : {}),
         });
 
-        const intVer = await runStructuredJsonRole<VerifierOutput>({
+        const intVer = intOutputs.some((o) => !o.passed)
+          ? { ok: false as const, aborted: false, error: 'Deterministic integration gate failed',
+              usage: { calls: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0,
+                latencyMs: 0, costUsd: 0, totalTokens: 0 } }
+          : await runStructuredJsonRole<VerifierOutput>({
           role: 'verifier',
           binding: verifierHigh,
           config,
@@ -2148,7 +2590,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           signal,
           validator: validateVerifierOutput,
           llmRunner,
-          maxSteps: 12,
+          maxSteps: 6,
           idleTimeoutMs: 120_000,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
@@ -2175,7 +2617,19 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           : null;
 
         const allDetOk = intOutputs.every((o) => o.passed);
-        if (intVer.ok && intVer.value.verdict === 'PASS' && allDetOk) {
+        const intEffectiveBlocking = intVer.ok
+          ? filterEffectiveBlockingDefects(
+              intVer.value.defects,
+              intRetryLocked ? priorIntegrationDefects : null,
+            )
+          : [];
+        const intHasBlocking = intVer.ok ? intEffectiveBlocking.length > 0 : true;
+        const intEffectivePass =
+          intVer.ok &&
+          allDetOk &&
+          !intHasBlocking && (intVer.value.verdict === 'PASS' || intRetryLocked || intVer.value.defects.length > 0);
+
+        if (intEffectivePass) {
           state = saveRunState(runDir, {
             ...state,
             integration_verification: {
@@ -2192,6 +2646,37 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             logLine: '✓ Integration verification passed',
           });
           break;
+        }
+
+        const detFails = intOutputs
+          .filter((o) => !o.passed)
+          .map((o) => ({
+            command: o.command,
+            exitCode: o.exitCode,
+            output: `${o.stdout}\n${o.stderr}`,
+          }));
+
+        if (intVer.ok && intVer.value.verdict === 'ARCHITECTURAL_FAIL') {
+          const anchorPhase = state.phases[state.phases.length - 1];
+          if (anchorPhase) {
+            const escRes = await handleEscalation({
+              reason: intVer.value.escalation_reason || 'Integration verifier returned ARCHITECTURAL_FAIL.',
+              affectedContracts: state.workspace.locked_contract_paths,
+              suggestedChange:
+                intEffectiveBlocking.map((d) => `${d.location}: ${d.required_fix}`).join('; ') ||
+                intVer.value.defects.map((d) => `${d.location}: ${d.required_fix}`).join('; ') ||
+                'Revise integration checks or phase contracts.',
+              phase: anchorPhase,
+              recentDefects:
+                intEffectiveBlocking.length > 0 ? intEffectiveBlocking : intVer.value.defects,
+              deterministicFailures: detFails,
+            });
+            if (escRes === 'aborted') return handleAbort();
+            if (escRes === 'blocked') return state;
+            priorIntegrationDefects = [];
+            priorIntegrationRef = null;
+            continue;
+          }
         }
 
         const nextRetry = state.integration_verification.retries + 1;
@@ -2220,21 +2705,40 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             status: 'running',
             retries: nextRetry,
             last_report_path: reportRel,
+            blocking_defects: intEffectiveBlocking,
+            attempt_ref: null,
           },
         });
 
+        if (checkBudgetBreaker()) return state;
+
         // Dispatch Coder once to fix integration wiring defects
         const coderBinding = getBinding('coder');
-        const defects: VerifierDefect[] = intVer.ok ? intVer.value.defects : [];
-        const detFails = intOutputs
-          .filter((o) => !o.passed)
-          .map((o) => ({
-            command: o.command,
-            exitCode: o.exitCode,
-            output: `${o.stdout}\n${o.stderr}`,
-          }));
+        const allDefects: VerifierDefect[] = intVer.ok ? intVer.value.defects : [];
+        const defects: VerifierDefect[] =
+          intEffectiveBlocking.length > 0 ? intEffectiveBlocking : allDefects;
+        priorIntegrationDefects = intEffectiveBlocking;
+        try {
+          priorIntegrationRef = await captureCheckpoint(
+            workspaceCwd,
+            runDir,
+            state.workspace.vcs_mode,
+            `integration_attempt_${nextRetry}`,
+            signal,
+          );
+        } catch {
+          priorIntegrationRef = null;
+        }
+        state = saveRunState(runDir, {
+          ...state,
+          integration_verification: {
+            ...state.integration_verification,
+            attempt_ref: priorIntegrationRef,
+          },
+        });
 
         let intPassOver = false;
+        let intEscalatedPayload: EscalateBlockerPayload | null = null;
         activeAgentRole = coderRole;
         const fixRes = await runRoleSession({
           role: 'coder',
@@ -2242,7 +2746,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           config,
           effort,
           systemPrompt: CODER_SYSTEM_PROMPT,
-          userPrompt: buildCoderRetryUserMessage({
+          userPrompt: environmentHeader + `\n## Original Goal\n${state.user_goal}\n## Approved Plan\n${readPlanMarkdown(runDir)}\n` +
+            (state.ownerResolution ? `## Owner Resolution\n${state.ownerResolution}\n` : '') + buildCoderRetryUserMessage({
             attempt: nextRetry,
             defects,
             deterministicFailures: detFails,
@@ -2251,14 +2756,16 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             onPassOver: () => {
               intPassOver = true;
             },
-            onEscalateBlocker: () => {},
+            onEscalateBlocker: (e) => {
+              intEscalatedPayload = e;
+            },
           }),
           workspaceCwd,
           fileState,
           signal,
           llmRunner,
           maxSteps: 14,
-          shouldStopAfterToolBatch: () => intPassOver,
+          shouldStopAfterToolBatch: () => intPassOver || intEscalatedPayload !== null,
           onBeforeFileMutate,
           onToolOutput: ({ output }) =>
             eventBus.emit({
@@ -2280,6 +2787,23 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         });
         recordUsage('coder', 'coder', fixRes.usage);
         if (fixRes.aborted) return handleAbort();
+
+        if (intEscalatedPayload !== null) {
+          const esc = intEscalatedPayload as EscalateBlockerPayload;
+          const anchorPhase = state.phases[state.phases.length - 1];
+          if (anchorPhase) {
+            const escRes = await handleEscalation({
+              reason: esc.reason,
+              affectedContracts: esc.affected_contracts,
+              suggestedChange: esc.suggested_change,
+              phase: anchorPhase,
+              recentDefects: defects,
+              deterministicFailures: detFails,
+            });
+            if (escRes === 'aborted') return handleAbort();
+            if (escRes === 'blocked') return state;
+          }
+        }
       }
     }
 
@@ -2291,6 +2815,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       type: 'run_finished',
       fsmState: 'COMPLETED',
       summary: `Completed ${state.phases.length} phase(s) cleanly.`,
+      health: state.telemetry.health,
     });
     return state;
   } catch (err) {
@@ -2353,7 +2878,17 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     affectedContracts: string[];
     suggestedChange: string;
     phase: PhaseState;
+    recentDefects?: VerifierDefect[];
+    deterministicFailures?: Array<{ command: string; exitCode: number; output: string }>;
   }): Promise<'replanned' | 'blocked' | 'aborted'> {
+    const blockerSignature = hashErrorSignature(escParams.reason + '\n' +
+      (escParams.deterministicFailures ?? []).map((f) => `${f.command}\n${f.output}`).join('\n'));
+    const signatures = state.blockerSignatures ?? [];
+    if (signatures.at(-1) === blockerSignature || state.circuit_breaker.tripped) {
+      blockForOwner(`Repeated blocker: ${escParams.reason}`);
+      return 'blocked';
+    }
+    state = saveRunState(runDir, { ...state, blockerSignatures: [...signatures, blockerSignature] });
     if (state.mode === 'plan') {
       state = emitTransition('BLOCKED_NEEDS_USER');
       eventBus.emit({
@@ -2393,9 +2928,17 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       logLine: escParams.reason,
     });
 
+    const allowUnlockedPaths = new Set([
+      ...unlockedContracts,
+      ...escParams.affectedContracts.map((p) => normalizeRepoPath(p)),
+    ]);
+
     const orchBinding = getBinding('orchestrator');
     let revisedPlan: OrchestratorPlanPayload | null = null;
+    let submittedDecision: OrchestratorDecision | null = null;
     const orchReg = createOrchestratorRegistry({
+      workspaceRoot: workspaceCwd,
+      onDecision: (d) => { submittedDecision = d; },
       onDispatchExplorer: resolvedModels.explorer
         ? async (q) => (await runExplorerPass(q, `explorer_esc_${nextCycle}`)).content
         : undefined,
@@ -2405,7 +2948,13 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       onSubmitPlan: (p) => {
         revisedPlan = p;
       },
+      allowUnlockedPaths,
     });
+
+    const attemptSummary = escParams.phase.attempt_history.map(
+      (a) =>
+        `Attempt ${a.attempt}: deterministic=${a.deterministic_passed ? 'PASS' : 'FAIL'}, verifier=${a.verifier_verdict}, changed=[${a.changed_files.join(', ')}]${a.summary ? ` — ${a.summary}` : ''}`,
+    );
 
     const escPrompt = buildOrchestratorEscalationUserMessage({
       state,
@@ -2414,6 +2963,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       affectedContracts: escParams.affectedContracts,
       suggestedChange: escParams.suggestedChange,
       deviations: state.deviations,
+      recentDefects: escParams.recentDefects,
+      deterministicFailures: escParams.deterministicFailures,
+      attemptSummary,
     });
 
     const escSession = await runRoleSession({
@@ -2422,14 +2974,14 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       config,
       effort,
       systemPrompt: ORCHESTRATOR_SYSTEM_PROMPT,
-      userPrompt: escPrompt,
+      userPrompt: environmentHeader + '\n' + escPrompt,
       registry: orchReg,
       workspaceCwd,
       fileState,
       signal,
       llmRunner,
       maxSteps: 10,
-      shouldStopAfterToolBatch: () => revisedPlan !== null,
+      shouldStopAfterToolBatch: () => revisedPlan !== null || submittedDecision !== null,
       onLog: (l) =>
         eventBus.emit({
           type: 'node_status',
@@ -2448,11 +3000,28 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     });
     recordUsage('orchestrator', 'orchestrator', escSession.usage);
     if (escSession.aborted) return 'aborted';
+    const decision = submittedDecision ?? (() => {
+      const parsed = extractJsonFromText(escSession.finalText);
+      const checked = parsed.ok ? validateOrchestratorDecision(parsed.value, { allowUnlockedPaths, workspaceRoot: workspaceCwd }) : null;
+      return checked?.ok ? checked.value : null;
+    })();
+    if (decision?.nextAction === 'block_needs_user') {
+      blockForOwner(decision.userQuestion, decision.missingInputs);
+      return 'blocked';
+    }
+    if (decision?.nextAction === 'retry_phase') {
+      state = saveRunState(runDir, { ...state,
+        circuit_breaker: { ...state.circuit_breaker, current_replan_cycles: nextCycle },
+        phases: state.phases.map((p) => p.phase_id === escParams.phase.phase_id
+          ? { ...p, status: 'pending', local_retry_count: 0 } : p) });
+      return 'replanned';
+    }
+    if (decision?.nextAction === 'replan') revisedPlan = decision.plan;
 
     if (!revisedPlan) {
       const parsed = extractJsonFromText(escSession.finalText);
       if (parsed.ok) {
-        const checked = validateOrchestratorPlanPayload(parsed.value);
+        const checked = validateOrchestratorPlanPayload(parsed.value, { allowUnlockedPaths, workspaceRoot: workspaceCwd });
         if (checked.ok) revisedPlan = checked.value;
       }
     }
@@ -2467,7 +3036,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       return 'blocked';
     }
 
-    const chosenRevisedPlan: OrchestratorPlanPayload = revisedPlan;
+    const chosenRevisedPlan: OrchestratorPlanPayload = normalizePlan(revisedPlan);
+    freezeContractHashes(workspaceCwd, runDir, chosenRevisedPlan.locked_contract_paths);
 
     // Unlock affected contracts and record deviation in DECISIONS.md
     for (const c of escParams.affectedContracts) {
@@ -2491,9 +3061,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       }
     }
 
+    const integrationRequired =
+      state.mode === 'orchestrator' &&
+      (chosenRevisedPlan.sizing_tier === 'large' || chosenRevisedPlan.integration_checks.length > 0);
+
     latestPlanPayload = chosenRevisedPlan;
     state = saveRunState(runDir, {
       ...state,
+      sizing_tier: chosenRevisedPlan.sizing_tier,
+      execution_strategy: chosenRevisedPlan.execution_strategy,
       circuit_breaker: {
         ...state.circuit_breaker,
         current_replan_cycles: nextCycle,
@@ -2502,13 +3078,26 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       },
       workspace: {
         ...state.workspace,
-        locked_contract_paths: chosenRevisedPlan.locked_contract_paths.map(normalizeRepoPath),
+        locked_contract_paths: chosenRevisedPlan.locked_contract_paths.map((p) => normalizeRepoPath(p)),
+        scaffolded_paths: chosenRevisedPlan.scaffolded_paths,
+        authorized_test_edits: chosenRevisedPlan.authorized_test_edits,
+        unlocked_contract_paths: [...unlockedContracts],
       },
       plan: {
         ...state.plan,
         version: state.plan.version + 1,
       },
       phases: rebuiltPhases,
+      integration_verification: {
+        ...state.integration_verification,
+        required: integrationRequired,
+        status: integrationRequired ? 'pending' : 'skipped',
+        commands: [...chosenRevisedPlan.integration_checks],
+        retries: 0,
+        blocking_defects: [],
+        attempt_ref: null,
+        last_report_path: null,
+      },
       deviations: [...state.deviations, deviation],
     });
     writePlanMarkdown(runDir, state, chosenRevisedPlan);
@@ -2553,7 +3142,7 @@ export function buildFinalRunReport(state: AgentRunState, changedFiles: string[]
     `## /${state.mode} ${statusHeading} (\`${state.fsm_state}\`)`,
     '',
     `**Goal:** ${state.user_goal.trim()}`,
-    `**Run ID:** \`${state.run_id}\` · **Tier:** \`${state.sizing_tier}\` · **Strategy:** \`${state.execution_strategy}\` · **Cost:** $${state.telemetry.total_cost_usd.toFixed(4)}`,
+    `**Run ID:** \`${state.run_id}\` · **Tier:** \`${state.sizing_tier}\` · **Strategy:** \`${state.execution_strategy}\` · **Cost:** ${state.telemetry.has_unknown_cost ? 'unknown (provider pricing unavailable)' : '$' + state.telemetry.total_cost_usd.toFixed(4)}`,
   ];
 
   if (state.phases.length > 0) {
@@ -2617,14 +3206,26 @@ export function buildFinalRunReport(state: AgentRunState, changedFiles: string[]
   if (state.circuit_breaker.tripped && state.circuit_breaker.trip_reason) {
     lines.push('', `**Circuit Breaker:** ${state.circuit_breaker.trip_reason}`);
   }
+  if (state.userQuestion && state.fsm_state === 'BLOCKED_NEEDS_USER') {
+    lines.push('', `**Input needed:** ${state.userQuestion}`);
+  }
+  if (state.telemetry.health) {
+    const h = state.telemetry.health;
+    lines.push('', `Harness health: medium verifier share ${(h.verifierMediumShare * 100).toFixed(0)}%; deterministic bounces ${h.deterministicBounceCount}; churn +${h.linesAdded}/-${h.linesDeleted} (${h.churnRatio.toFixed(2)}).`,
+      `Cache hit rates: ${Object.entries(h.cacheHitRateByRole).map(([role, rate]) => `${role} ${(rate * 100).toFixed(0)}%`).join(', ') || '(no calls)'}.`);
+  }
 
   const activeRoles = Object.entries(state.telemetry.by_role).filter(([, t]) => t.calls > 0);
   if (activeRoles.length > 0) {
     lines.push('', '### Role Usage');
     for (const [role, t] of activeRoles) {
       const totalTokens = t.input_tokens + t.output_tokens;
+      const cachedSuffix =
+        t.cached_input_tokens > 0
+          ? ` (+${t.cached_input_tokens.toLocaleString('en-US')} cached)`
+          : '';
       lines.push(
-        `- \`${role}\`: ${t.calls} call(s), ${totalTokens.toLocaleString('en-US')} tokens, ${(t.latency_ms / 1000).toFixed(1)}s`,
+        `- \`${role}\`: ${t.calls} call(s), ${totalTokens.toLocaleString('en-US')} tokens${cachedSuffix}, ${(t.latency_ms / 1000).toFixed(1)}s`,
       );
     }
   }

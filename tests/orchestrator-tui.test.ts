@@ -244,6 +244,7 @@ test('OrchestratorTreePanel, PlanApprovalBar, and ModeConfigWizardScreen render 
           phases: [
             {
               phase_id: 'P1',
+              kind: 'mutation',
               title: 'Implement core',
               is_phase_zero: false,
               depends_on: [],
@@ -419,4 +420,44 @@ test('SessionScreen renders restored orchestratorTree + InterruptResumeBar and e
   assert.ok(out.includes('AGENT INTERRUPTED'));
   assert.ok(out.includes('ORCHESTRATOR') || out.includes('/orchestrator'));
   assert.ok(out.includes('orchestrator'));
+});
+
+test('Composer supports Shift+Up/Shift+Down transcript scrolling alongside PgUp/PgDn', async () => {
+  const { Composer } = await import('../src/ui/components/Composer.js');
+  const stdout = new PassThrough() as PassThrough & { columns: number; rows: number };
+  stdout.columns = 90;
+  stdout.rows = 24;
+  const stdin = new PassThrough() as PassThrough & {
+    isTTY: boolean;
+    setRawMode: () => void;
+    ref: () => void;
+    unref: () => void;
+  };
+  stdin.isTTY = true;
+  stdin.setRawMode = () => {};
+  stdin.ref = () => {};
+  stdin.unref = () => {};
+
+  const deltas: number[] = [];
+  const inst = render(
+    React.createElement(Composer, {
+      mode: 'ORCHESTRATOR',
+      width: 90,
+      termRows: 24,
+      onSubmit: () => {},
+      onCycleMode: () => {},
+      onClearSession: () => {},
+      onScrollTranscript: (d) => deltas.push(d),
+    }),
+    { stdout: stdout as unknown as NodeJS.WriteStream, stdin: stdin as unknown as NodeJS.ReadStream, debug: true },
+  );
+
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('\x1b[1;2A'); // Shift+Up
+  await new Promise((r) => setTimeout(r, 30));
+  stdin.write('\x1b[1;2B'); // Shift+Down
+  await new Promise((r) => setTimeout(r, 40));
+  inst.unmount();
+
+  assert.deepEqual(deltas, [3, -3]);
 });

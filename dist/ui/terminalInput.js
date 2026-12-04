@@ -1,6 +1,22 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import React, { useContext, useEffect } from 'react';
+/**
+ * Decodes X11/SGR mouse wheel events (`button` bit 6 set: 64 = wheel up, 65 = wheel down,
+ * preserving modifier bits like Ctrl=16 / Shift=4 / Meta=8).
+ */
+export function getMouseWheelDirection(ev) {
+    if (!ev.pressed)
+        return null;
+    if ((ev.button & 64) === 0)
+        return null;
+    const dir = ev.button & 3;
+    if (dir === 0)
+        return 'up';
+    if (dir === 1)
+        return 'down';
+    return null;
+}
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
 const SGR_MOUSE_PREFIX = '\x1b[<';

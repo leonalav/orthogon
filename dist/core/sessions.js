@@ -1,8 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getOrthogonHome } from './customize.js';
-import { createEmptyFileHistoryState, deleteSessionFileHistory, normalizeFileHistoryState, } from './fileHistory.js';
+import { createEmptyFileHistoryState, deleteSessionFileHistory, normalizeFileHistoryState, sameWorkspacePath, } from './fileHistory.js';
 import { createEmptySessionUsage } from './usage.js';
+import { expandTilde } from './workspace.js';
+/** Match persisted local directories independently of display shortening or Windows casing. */
+export function matchesSessionWorkspace(session, workspacePath) {
+    if (!session.workspacePath || !workspacePath)
+        return false;
+    if (session.workspacePath.startsWith('ssh://') || workspacePath.startsWith('ssh://')) {
+        return session.workspacePath === workspacePath;
+    }
+    return sameWorkspacePath(expandTilde(session.workspacePath), expandTilde(workspacePath));
+}
 export function getSessionsDir() {
     return path.join(getOrthogonHome(), 'sessions');
 }

@@ -1,5 +1,5 @@
 import { parseLogoMode } from '../ui/logo/capabilities.js';
-import { listSessions } from './sessions.js';
+import { listSessions, matchesSessionWorkspace } from './sessions.js';
 export function parseCliArgs(argv) {
     const opts = {
         help: false,
@@ -77,7 +77,7 @@ export function parseCliArgs(argv) {
 export function resolveCliSessionIntent(opts, workspaceDisplayPath) {
     if (opts.continueLatest) {
         const all = listSessions();
-        const match = all.find((s) => s.workspacePath === workspaceDisplayPath) ?? all[0];
+        const match = all.find((s) => matchesSessionWorkspace(s, workspaceDisplayPath)) ?? all[0];
         if (match) {
             return { initialSessionId: match.id, openResumeScreen: false };
         }

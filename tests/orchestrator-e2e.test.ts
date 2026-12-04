@@ -69,8 +69,9 @@ function usage(inTok = 100, outTok = 40, cacheRead = 0): StreamChatResult['usage
 }
 
 test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, LOCAL_FAIL retry, escalate_blocker, integration verification, and resume', async (t) => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-e2e-orch-'));
-  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  let ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-e2e-orch-'));
+  const workspaces = [ws];
+  t.after(() => workspaces.forEach((root) => fs.rmSync(root, { recursive: true, force: true })));
   fs.writeFileSync(path.join(ws, 'README.md'), '# Demo Project\n', 'utf8');
 
   const cfg = makeConfiguredConfig();
@@ -151,6 +152,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
                 phases: [
                   {
                     phase_id: 'P0',
+                    kind: 'mutation',
                     title: 'Shared Contracts',
                     is_phase_zero: true,
                     depends_on: [],
@@ -161,6 +163,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
                   },
                   {
                     phase_id: 'P1',
+                    kind: 'mutation',
                     title: 'Core Module',
                     is_phase_zero: false,
                     depends_on: ['P0'],
@@ -171,6 +174,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
                   },
                   {
                     phase_id: 'P2',
+                    kind: 'mutation',
                     title: 'Consumer Wiring',
                     is_phase_zero: false,
                     depends_on: ['P1'],
@@ -207,6 +211,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
               phases: [
                 {
                   phase_id: 'P0',
+                  kind: 'mutation',
                   title: 'Shared Contracts',
                   is_phase_zero: true,
                   depends_on: [],
@@ -217,6 +222,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
                 },
                 {
                   phase_id: 'P1',
+                  kind: 'mutation',
                   title: 'Core Module',
                   is_phase_zero: false,
                   depends_on: ['P0'],
@@ -227,6 +233,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
                 },
                 {
                   phase_id: 'P2',
+                  kind: 'mutation',
                   title: 'Consumer Wiring (Revised)',
                   is_phase_zero: false,
                   depends_on: ['P1'],
@@ -411,7 +418,8 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
       assert.ok(!userPayload.includes('CODER_COT_SECRET_P1'));
 
       // Return LOCAL_FAIL when src/core.ts has 'bad'
-      if (userPayload.includes('id: "bad"')) {
+      const currentDiff = userPayload.match(/source="git_diff">([\s\S]*?)<\/untrusted_repo_data>/)?.[1] ?? '';
+      if (currentDiff.includes('id: "bad"')) {
         return {
           text: JSON.stringify({
             verdict: 'LOCAL_FAIL',
@@ -469,7 +477,7 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
 
   assert.equal(approvalPrompts, 1);
   assert.equal(reviewerCount, 2, 'Plan reviewer should run REVISE then APPROVE');
-  assert.ok(verifierCount >= 4, 'Should verify P0, P1 fail+pass, P2, and Integration');
+  assert.ok(verifierCount >= 4, `Should verify P0, P1 fail+pass, P2, and Integration: ${JSON.stringify({ verifierCount, state: finalState.fsm_state, phases: finalState.phases, breaker: finalState.circuit_breaker })}`);
   assert.equal(finalState.fsm_state, 'COMPLETED');
   assert.equal(finalState.sizing_tier, 'large');
   assert.equal(finalState.integration_verification.status, 'passed');
@@ -484,6 +492,8 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
   assert.ok(reloaded && validateAgentRunState(reloaded).ok);
 
   // Verify resumeAgentRun works cleanly on a paused/aborted run
+  ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-e2e-resume-'));
+  workspaces.push(ws);
   const abortedState = await runAgentEngine({
     mode: 'orchestrator',
     userGoal: 'Test abort and resume',
@@ -562,6 +572,7 @@ test('E2E /plan mode executes Planner -> Explorer -> Executor -> Verifier(LOCAL_
           phases: [
             {
               phase_id: 'P1',
+              kind: 'mutation',
               title: 'Fix add()',
               is_phase_zero: false,
               depends_on: [],
@@ -610,7 +621,7 @@ test('E2E /plan mode executes Planner -> Explorer -> Executor -> Verifier(LOCAL_
 
     if (params.modelId === 'ver-med' || params.modelId === 'ver-high') {
       const userPayload = params.messages[1].role === 'user' ? params.messages[1].content : '';
-      if (userPayload.includes('TODO remove')) {
+      if (userPayload.includes('+export const add = (a, b) => a + b; // TODO remove')) {
         return {
           text: JSON.stringify({
             verdict: 'LOCAL_FAIL',
@@ -618,7 +629,7 @@ test('E2E /plan mode executes Planner -> Explorer -> Executor -> Verifier(LOCAL_
             defects: [
               {
                 id: 'D1',
-                severity: 'warning',
+                severity: 'blocking',
                 category: 'bug',
                 location: 'calc.js:1',
                 description: 'Stray TODO comment left in calc.js',
@@ -721,6 +732,7 @@ test('E2E: silent locked Phase 0 contract violation is caught deterministically 
           phases: [
             {
               phase_id: 'P1',
+              kind: 'mutation',
               title: 'Impl feature',
               is_phase_zero: false,
               depends_on: [],
@@ -878,6 +890,7 @@ test('E2E: oscillating Coder <-> Verifier failures trip circuit breaker and JSON
           phases: [
             {
               phase_id: 'P1',
+              kind: 'mutation',
               title: 'Oscillating phase',
               is_phase_zero: false,
               depends_on: [],
@@ -940,7 +953,8 @@ test('E2E: oscillating Coder <-> Verifier failures trip circuit breaker and JSON
     }
     if (params.modelId === 'ver-med' || params.modelId === 'ver-high') {
       const userPayload = params.messages[1].role === 'user' ? params.messages[1].content : '';
-      const isA = userPayload.includes('v = 1');
+      const currentDiff = userPayload.match(/source="git_diff">([\s\S]*?)<\/untrusted_repo_data>/)?.[1] ?? '';
+      const isA = currentDiff.includes('v = 1');
       return {
         text: JSON.stringify({
           verdict: 'LOCAL_FAIL',
@@ -981,6 +995,7 @@ test('E2E: oscillating Coder <-> Verifier failures trip circuit breaker and JSON
   assert.ok(state.circuit_breaker.tripped, 'Circuit breaker should trip on A -> B -> A oscillation');
   assert.ok(
     (state.circuit_breaker.trip_reason ?? '').includes('Oscillation') ||
+      (state.circuit_breaker.trip_reason ?? '').includes('same normalized blocker') ||
       (state.circuit_breaker.trip_reason ?? '').includes('Exceeded max_replan_cycles'),
   );
   assert.equal(state.fsm_state, 'BLOCKED_NEEDS_USER');

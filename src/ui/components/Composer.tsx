@@ -618,6 +618,14 @@ export const Composer: React.FC<ComposerProps> = ({
           onScrollTranscript?.(-8);
           return;
         }
+        if (key.shift && key.upArrow) {
+          onScrollTranscript?.(3);
+          return;
+        }
+        if (key.shift && key.downArrow) {
+          onScrollTranscript?.(-3);
+          return;
+        }
       }
 
       if (paletteOpen && trigger) {

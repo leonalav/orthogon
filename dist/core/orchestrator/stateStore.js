@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { cacheHitRate } from '../usage.js';
 import { validateAgentRunState, } from './schema.js';
 const SKIP_DIGEST_DIRS = new Set([
     '.git',
@@ -115,8 +116,29 @@ export function createRunDirectory(workspaceCwd, runId) {
     return runDir;
 }
 export function saveRunState(runDir, state) {
+    const attempts = state.phases.flatMap((p) => p.attempt_history);
+    const rejectionCategories = {};
+    for (const a of attempts.filter((a) => a.verifier_verdict !== 'PASS')) {
+        const categories = a.blocking_defects?.map((d) => d.category) ?? [
+            !a.deterministic_passed ? a.summary?.startsWith('NO_OP_PHASE') ? 'NO_OP_PHASE' : 'deterministic' : a.verifier_verdict
+        ];
+        for (const category of categories)
+            rejectionCategories[category] = (rejectionCategories[category] ?? 0) + 1;
+    }
+    const medium = state.telemetry.by_role.verifier_medium?.calls ?? 0;
+    const high = state.telemetry.by_role.verifier_high?.calls ?? 0;
+    const linesAdded = attempts.reduce((n, a) => n + (a.lines_added ?? 0), 0);
+    const linesDeleted = attempts.reduce((n, a) => n + (a.lines_deleted ?? 0), 0);
     const stamped = {
         ...state,
+        telemetry: { ...state.telemetry, health: {
+                cacheHitRateByRole: Object.fromEntries(Object.entries(state.telemetry.by_role).map(([role, r]) => [role, cacheHitRate(r.input_tokens, r.cached_input_tokens)])),
+                verifierMediumShare: medium + high ? medium / (medium + high) : 0,
+                linesAdded, linesDeleted, churnRatio: (linesAdded + linesDeleted) / Math.max(1, Math.abs(linesAdded - linesDeleted)),
+                deterministicBounceCount: attempts.filter((a) => !a.deterministic_passed).length +
+                    (state.integration_verification.deterministic_bounce_count ?? 0),
+                rejectionCategories,
+            } },
         updated_at: new Date().toISOString(),
     };
     const check = validateAgentRunState(stamped);
@@ -132,6 +154,13 @@ export function loadRunState(runDir) {
         return null;
     try {
         const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        // Old v1 manifests did not distinguish audit phases from mutations.
+        if (raw && typeof raw === 'object' && 'phases' in raw && Array.isArray(raw.phases)) {
+            for (const phase of raw.phases) {
+                if (phase && typeof phase === 'object' && phase.kind === undefined)
+                    phase.kind = 'mutation';
+            }
+        }
         const check = validateAgentRunState(raw);
         return check.ok ? check.value : null;
     }
@@ -320,6 +349,7 @@ export function writePlanMarkdown(runDir, state, planPayload) {
         lines.push(`### ${ph.phase_id}: ${ph.title}${ph.is_phase_zero ? ' (Phase 0)' : ''}`);
         lines.push('');
         lines.push(`- **Depends On:** ${ph.depends_on.length > 0 ? ph.depends_on.join(', ') : '(none)'}`);
+        lines.push(`- **Kind:** ${ph.kind}`);
         lines.push(`- **Owned Paths:** ${ph.owned_paths.length > 0 ? ph.owned_paths.map((p) => `\`${p}\``).join(', ') : '(unrestricted)'}`);
         lines.push('');
         lines.push(ph.spec_summary);
@@ -462,8 +492,12 @@ export function generateWorkspaceTreeDigest(workspaceCwd, runDir, maxFiles = 200
         for (const entry of entries) {
             if (lines.length >= maxFiles)
                 break;
-            if (SKIP_DIGEST_DIRS.has(entry.name))
+            const lowerName = entry.name.toLowerCase();
+            if (SKIP_DIGEST_DIRS.has(entry.name) ||
+                lowerName.endsWith('.egg-info') ||
+                lowerName.endsWith('.dist-info')) {
                 continue;
+            }
             const abs = path.join(dir, entry.name);
             if (entry.isDirectory()) {
                 walk(abs);

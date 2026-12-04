@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+export const ROLE_TURN_CAPS = {
+    explorer: 5, researcher: 3, coder: 28, executor: 28, verifier: 10,
+    plan_reviewer: 4, orchestrator: 14, planner: 14,
+};
 /**
  * Strip volatile tokens (ANSI colors, timestamps, durations, hex pointers, PIDs,
  * and temp directories) so identical failures produce identical error signatures.
@@ -19,6 +23,8 @@ export function normalizeErrorOutput(raw) {
         .replace(/(?:\/tmp\/|\/var\/folders\/[^\s:'"]+|(?:[A-Za-z]:)?[\\/][^\s:'"]*?[\\/]Temp[\\/])[^\s:'"]+/gi, '<TMP_PATH>')
         // PIDs like pid=1234 or (PID 1234)
         .replace(/\b(pid[=:\s]+)\d+/gi, '$1<PID>')
+        // Spill-file names carry capture timestamps, not failure identity.
+        .replace(/gate_\d+_(stdout|stderr)/g, 'gate_<CAPTURE>_$1')
         // Collapse whitespace
         .replace(/\r\n/g, '\n')
         .replace(/[ \t]+/g, ' ')
@@ -56,6 +62,12 @@ export function evaluateCircuitBreaker(input) {
         };
     }
     const failingPrior = attemptHistory.filter((a) => a.verifier_verdict !== 'PASS');
+    const previous = attemptHistory.at(-1);
+    if (errorSignatureSha256 && previous?.verifier_verdict !== 'PASS' &&
+        previous?.error_signature_sha256 === errorSignatureSha256) {
+        return { tripped: true, reason: 'repeated_failure_signature',
+            detail: 'Two consecutive attempts failed on the same normalized blocker/command signature.' };
+    }
     // Detect A -> B -> A oscillation across consecutive attempts BEFORE generic repeat check
     if (attemptHistory.length >= 2) {
         const twoBack = attemptHistory[attemptHistory.length - 2];

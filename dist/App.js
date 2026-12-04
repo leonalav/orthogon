@@ -31,11 +31,11 @@ import { SshWorkspaceClient } from './core/sshTransport.js';
 import { createWorktree, listWorktrees, removeWorktree } from './core/worktree.js';
 import { createPermissionSessionState, parsePermissionTierArg, PERMISSION_TIER_META, resetPermissionSessionState, } from './core/permissions.js';
 import { refreshPricingCatalog, resolveModelPricing, } from './core/pricing.js';
-import { createNewSession, deleteSession, deriveFallbackTitle, isRevertibleUserEntry, listSessions, loadSession, saveSessionAsync, } from './core/sessions.js';
+import { createNewSession, deleteSession, deriveFallbackTitle, isRevertibleUserEntry, listSessions, loadSession, matchesSessionWorkspace, saveSessionAsync, } from './core/sessions.js';
 import { createDefaultToolRegistry } from './core/tools/builtin/index.js';
 import { FileStateCache } from './core/tools/fileState.js';
 import { computeContextPercent, createEmptySessionUsage, formatTokenCount, recordTurnUsage, } from './core/usage.js';
-import { createSshWorkspaceInfo, inspectWorkspace, } from './core/workspace.js';
+import { createSshWorkspaceInfo, expandTilde, inspectWorkspace, } from './core/workspace.js';
 import { createAgentInspectorState, } from './ui/components/AgentInspectorView.js';
 import { CTRL_C_EXIT_WINDOW_MS, isWithinCtrlCExitWindow, } from './ui/components/Composer.js';
 import { describeLogoCapabilities, detectLogoProtocol, parseLogoMode, } from './ui/logo/capabilities.js';
@@ -265,7 +265,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         });
     }, []);
     const [session, setSession] = useState(() => createNewSession({
-        workspacePath: initialWorkspace.displayPath,
+        workspacePath: initialWorkspace.ssh ? initialWorkspace.displayPath : initialWorkspace.cwd,
         modelId: activeModelLabel,
         providerName: activeModel?.providerName ?? null,
         mode: 'CODE',
@@ -448,7 +448,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         setInspectedRole(null);
         setOrchestratorCostSynced(false);
         const fresh = createNewSession({
-            workspacePath: workspace.displayPath,
+            workspacePath: workspace.ssh ? workspace.displayPath : workspace.cwd,
             modelId: activeModelLabel,
             providerName: activeModel?.providerName ?? null,
             mode,
@@ -465,6 +465,8 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         effectiveEffort,
         mode,
         workspace.displayPath,
+        workspace.cwd,
+        workspace.ssh,
     ]);
     const appendEntries = useCallback((...newItems) => {
         const next = {
@@ -589,6 +591,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
             let effectiveConversationContext = opts.conversationContext;
             let effectiveResumeRunId = opts.resumeRunId;
             let effectiveAutoResume = opts.autoResume;
+            let ownerReply;
             if (opts.resolveFollowUpInput !== undefined) {
                 const sessionRunId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
                 const latestRun = (sessionRunId ? loadRunState(getRunDir(workspace.cwd, sessionRunId)) : null) ??
@@ -599,6 +602,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
                 });
                 if (decision.kind === 'resume_run') {
                     effectiveResumeRunId = decision.runId;
+                    ownerReply = decision.userReply;
                     effectiveAutoResume = true;
                     activeRunId = decision.runId;
                 }
@@ -688,6 +692,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
             const finalState = effectiveResumeRunId
                 ? await resumeAgentRun({
                     runId: effectiveResumeRunId,
+                    userReply: ownerReply,
                     config: activeCfg,
                     workspaceCwd: workspace.cwd,
                     effort: effectiveEffort,
@@ -819,7 +824,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
             restoredSession = loadSession(cp.sessionId);
         }
         if (!restoredSession) {
-            const wsMatch = listSessions().find((s) => s.workspacePath === workspace.displayPath);
+            const wsMatch = listSessions().find((s) => matchesSessionWorkspace(s, workspace.cwd));
             if (wsMatch) {
                 restoredSession = loadSession(wsMatch.id);
             }
@@ -981,10 +986,10 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         let targetCwd = workspace.cwd;
         if (!workspace.ssh &&
             loaded.workspacePath &&
-            loaded.workspacePath !== workspace.displayPath &&
-            fs.existsSync(loaded.workspacePath)) {
+            !matchesSessionWorkspace(loaded, workspace.cwd) &&
+            fs.existsSync(expandTilde(loaded.workspacePath))) {
             try {
-                if (fs.statSync(loaded.workspacePath).isDirectory()) {
+                if (fs.statSync(expandTilde(loaded.workspacePath)).isDirectory()) {
                     const nextWs = inspectWorkspace(loaded.workspacePath);
                     try {
                         process.chdir(nextWs.cwd);
@@ -1085,6 +1090,11 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         lspManagerRef.current?.setWorkspace(nextWs.cwd);
         setConfig(updated);
         setWorkspace(nextWs);
+        // Update the record before appendEntries or another asynchronous save can use it.
+        const nextSession = { ...sessionRef.current, workspacePath: nextWs.cwd };
+        sessionRef.current = nextSession;
+        setSession(nextSession);
+        void saveSessionAsync(nextSession);
         if (returnScreen === 'mode-config') {
             setScreen('mode-config');
             return;
@@ -1110,6 +1120,10 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
         }));
         setConfig(updated);
         setWorkspace(nextWs);
+        const nextSession = { ...sessionRef.current, workspacePath: nextWs.displayPath };
+        sessionRef.current = nextSession;
+        setSession(nextSession);
+        void saveSessionAsync(nextSession);
         if (returnScreen === 'mode-config') {
             setScreen('mode-config');
             return;
@@ -1784,7 +1798,27 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
                 return;
             }
             if (cmd === 'new' || cmd === 'clear' || cmd === 'reset') {
+                if (cmd !== 'new' && !workspace.ssh) {
+                    const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+                    const run = runId ? loadRunState(getRunDir(workspace.cwd, runId)) : null;
+                    if (run?.fsm_state === 'BLOCKED_NEEDS_USER') {
+                        appendEntries(userEntry, { id: `s-${Date.now()}`, role: 'system',
+                            text: 'This run is waiting for your reply. Use /cancel or /new to abandon it.' });
+                        return;
+                    }
+                }
                 startBrandNewSession();
+                return;
+            }
+            if (cmd === 'cancel') {
+                abortActiveStream();
+                const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+                const dir = runId ? getRunDir(workspace.cwd, runId) : null;
+                const run = dir ? loadRunState(dir) : null;
+                if (run && dir && run.fsm_state !== 'COMPLETED')
+                    saveRunState(dir, { ...run, fsm_state: 'ABORTED' });
+                setMode('CODE');
+                appendEntries(userEntry, { id: `s-${Date.now()}`, role: 'system', text: 'Cancelled the active run. Enter a new goal or use /new for a new chat.' });
                 return;
             }
             if (cmd === 'resume' || cmd === 'history' || cmd === 'chats' || cmd === 'sessions') {
@@ -2129,6 +2163,7 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
                 if (parsed.kind === 'run') {
                     void launchModeEngineRun(targetMode, {
                         goal: parsed.goal,
+                        resolveFollowUpInput: parsed.goal,
                         autoApprove: parsed.autoApprove,
                     });
                     return;
@@ -2278,6 +2313,14 @@ export const App = ({ workspace: initialWorkspace, initialConfig, initialLogoMod
                 text: `Unknown command "/${cmd}". Type / to browse commands or /help for shortcuts.`,
             });
             return;
+        }
+        if (!workspace.ssh) {
+            const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+            const blocked = runId ? loadRunState(getRunDir(workspace.cwd, runId)) : null;
+            if (blocked?.fsm_state === 'BLOCKED_NEEDS_USER') {
+                void launchModeEngineRun(blocked.mode, { goal: trimmed, resolveFollowUpInput: trimmed });
+                return;
+            }
         }
         // Detect mid-query /<skill-slug> references so spawned skills load their instructions
         let inlineSkill;

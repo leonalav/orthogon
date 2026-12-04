@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import React from 'react';
+import fs from 'node:fs';
 import { render } from 'ink';
 import { App } from './App.js';
 import { parseCliArgs, resolveCliSessionIntent } from './core/cliArgs.js';
 import { getActiveModel, loadConfig } from './core/config.js';
 import { getSupportedEfforts, reconcileEffort } from './core/effort.js';
-import { inspectWorkspace } from './core/workspace.js';
+import { expandTilde, inspectWorkspace } from './core/workspace.js';
 import { detectLogoProtocol, } from './ui/logo/capabilities.js';
 import { KITTY_CLEAR_IMAGES } from './ui/logo/protocols.js';
 import { renderStaticPreview } from './ui/preview.js';
@@ -40,9 +41,21 @@ async function main() {
         printHelp();
         return;
     }
-    const workspace = inspectWorkspace(process.cwd());
-    const protocol = detectLogoProtocol(opts.logoMode);
     const initialConfig = loadConfig();
+    let startupPath = process.cwd();
+    const remembered = initialConfig.recentWorkspaces[0];
+    if (remembered?.kind === 'local') {
+        try {
+            const rememberedPath = expandTilde(remembered.path);
+            if (fs.statSync(rememberedPath).isDirectory())
+                startupPath = rememberedPath;
+        }
+        catch {
+            // A removed/unavailable workspace must not prevent startup.
+        }
+    }
+    const workspace = inspectWorkspace(startupPath);
+    const protocol = detectLogoProtocol(opts.logoMode);
     const sessionIntent = resolveCliSessionIntent(opts, workspace.displayPath);
     if (opts.preview) {
         const previewCols = opts.cols ?? process.stdout.columns ?? 80;

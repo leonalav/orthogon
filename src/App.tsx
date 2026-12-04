@@ -138,6 +138,7 @@ import {
   isRevertibleUserEntry,
   listSessions,
   loadSession,
+  matchesSessionWorkspace,
   saveSession,
   saveSessionAsync,
 } from './core/sessions.js';
@@ -153,6 +154,7 @@ import {
 } from './core/usage.js';
 import {
   createSshWorkspaceInfo,
+  expandTilde,
   inspectWorkspace,
   type SshWorkspaceTarget,
   type WorkspaceInfo,
@@ -505,7 +507,7 @@ export const App: React.FC<AppProps> = ({
 
   const [session, setSession] = useState<ChatSessionRecord>(() =>
     createNewSession({
-      workspacePath: initialWorkspace.displayPath,
+      workspacePath: initialWorkspace.ssh ? initialWorkspace.displayPath : initialWorkspace.cwd,
       modelId: activeModelLabel,
       providerName: activeModel?.providerName ?? null,
       mode: 'CODE',
@@ -706,7 +708,7 @@ export const App: React.FC<AppProps> = ({
     setInspectedRole(null);
     setOrchestratorCostSynced(false);
     const fresh = createNewSession({
-      workspacePath: workspace.displayPath,
+      workspacePath: workspace.ssh ? workspace.displayPath : workspace.cwd,
       modelId: activeModelLabel,
       providerName: activeModel?.providerName ?? null,
       mode,
@@ -723,6 +725,8 @@ export const App: React.FC<AppProps> = ({
     effectiveEffort,
     mode,
     workspace.displayPath,
+    workspace.cwd,
+    workspace.ssh,
   ]);
 
   const appendEntries = useCallback((...newItems: ChatEntry[]) => {
@@ -883,6 +887,7 @@ export const App: React.FC<AppProps> = ({
         let effectiveConversationContext = opts.conversationContext;
         let effectiveResumeRunId = opts.resumeRunId;
         let effectiveAutoResume = opts.autoResume;
+        let ownerReply: string | undefined;
 
         if (opts.resolveFollowUpInput !== undefined) {
           const sessionRunId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
@@ -895,6 +900,7 @@ export const App: React.FC<AppProps> = ({
           });
           if (decision.kind === 'resume_run') {
             effectiveResumeRunId = decision.runId;
+            ownerReply = decision.userReply;
             effectiveAutoResume = true;
             activeRunId = decision.runId;
           } else {
@@ -991,6 +997,7 @@ export const App: React.FC<AppProps> = ({
         const finalState = effectiveResumeRunId
           ? await resumeAgentRun({
               runId: effectiveResumeRunId,
+              userReply: ownerReply,
               config: activeCfg,
               workspaceCwd: workspace.cwd,
               effort: effectiveEffort,
@@ -1133,7 +1140,7 @@ export const App: React.FC<AppProps> = ({
       restoredSession = loadSession(cp.sessionId);
     }
     if (!restoredSession) {
-      const wsMatch = listSessions().find((s) => s.workspacePath === workspace.displayPath);
+      const wsMatch = listSessions().find((s) => matchesSessionWorkspace(s, workspace.cwd));
       if (wsMatch) {
         restoredSession = loadSession(wsMatch.id);
       }
@@ -1349,11 +1356,11 @@ export const App: React.FC<AppProps> = ({
       if (
         !workspace.ssh &&
         loaded.workspacePath &&
-        loaded.workspacePath !== workspace.displayPath &&
-        fs.existsSync(loaded.workspacePath)
+        !matchesSessionWorkspace(loaded, workspace.cwd) &&
+        fs.existsSync(expandTilde(loaded.workspacePath))
       ) {
         try {
-          if (fs.statSync(loaded.workspacePath).isDirectory()) {
+          if (fs.statSync(expandTilde(loaded.workspacePath)).isDirectory()) {
             const nextWs = inspectWorkspace(loaded.workspacePath);
             try {
               process.chdir(nextWs.cwd);
@@ -1469,6 +1476,11 @@ export const App: React.FC<AppProps> = ({
       lspManagerRef.current?.setWorkspace(nextWs.cwd);
       setConfig(updated);
       setWorkspace(nextWs);
+      // Update the record before appendEntries or another asynchronous save can use it.
+      const nextSession = { ...sessionRef.current, workspacePath: nextWs.cwd };
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+      void saveSessionAsync(nextSession);
       if (returnScreen === 'mode-config') {
         setScreen('mode-config');
         return;
@@ -1500,6 +1512,10 @@ export const App: React.FC<AppProps> = ({
       );
       setConfig(updated);
       setWorkspace(nextWs);
+      const nextSession = { ...sessionRef.current, workspacePath: nextWs.displayPath };
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+      void saveSessionAsync(nextSession);
       if (returnScreen === 'mode-config') {
         setScreen('mode-config');
         return;
@@ -2288,7 +2304,26 @@ export const App: React.FC<AppProps> = ({
         }
 
         if (cmd === 'new' || cmd === 'clear' || cmd === 'reset') {
+          if (cmd !== 'new' && !workspace.ssh) {
+            const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+            const run = runId ? loadRunState(getRunDir(workspace.cwd, runId)) : null;
+            if (run?.fsm_state === 'BLOCKED_NEEDS_USER') {
+              appendEntries(userEntry, { id: `s-${Date.now()}`, role: 'system',
+                text: 'This run is waiting for your reply. Use /cancel or /new to abandon it.' });
+              return;
+            }
+          }
           startBrandNewSession();
+          return;
+        }
+        if (cmd === 'cancel') {
+          abortActiveStream();
+          const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+          const dir = runId ? getRunDir(workspace.cwd, runId) : null;
+          const run = dir ? loadRunState(dir) : null;
+          if (run && dir && run.fsm_state !== 'COMPLETED') saveRunState(dir, { ...run, fsm_state: 'ABORTED' });
+          setMode('CODE');
+          appendEntries(userEntry, { id: `s-${Date.now()}`, role: 'system', text: 'Cancelled the active run. Enter a new goal or use /new for a new chat.' });
           return;
         }
 
@@ -2674,6 +2709,7 @@ export const App: React.FC<AppProps> = ({
           if (parsed.kind === 'run') {
             void launchModeEngineRun(targetMode, {
               goal: parsed.goal,
+              resolveFollowUpInput: parsed.goal,
               autoApprove: parsed.autoApprove,
             });
             return;
@@ -2839,6 +2875,14 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
+      if (!workspace.ssh) {
+        const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
+        const blocked = runId ? loadRunState(getRunDir(workspace.cwd, runId)) : null;
+        if (blocked?.fsm_state === 'BLOCKED_NEEDS_USER') {
+          void launchModeEngineRun(blocked.mode, { goal: trimmed, resolveFollowUpInput: trimmed });
+          return;
+        }
+      }
       // Detect mid-query /<skill-slug> references so spawned skills load their instructions
       let inlineSkill:
         | { slug: string; path: string; lines: number; content: string }

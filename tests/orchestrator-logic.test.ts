@@ -55,7 +55,7 @@ test('autoclassify triggers high tier deterministically for every risk rule and 
   assert.equal(pubApi.tier, 'high');
   assert.ok(pubApi.reasons.includes('public_api_or_contract_changed'));
 
-  const bigLines = classifyVerifierTier({ ...base, changedLines: 251 });
+  const bigLines = classifyVerifierTier({ ...base, changedLines: 401 });
   assert.equal(bigLines.tier, 'high');
   assert.ok(bigLines.reasons.includes('diff_size_threshold_exceeded'));
 

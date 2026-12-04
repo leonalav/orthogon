@@ -2,6 +2,9 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isTestOrDocPath } from './autoclassify.js';
+import { writeFileAtomicSync } from './stateStore.js';
+import { toRepoRelativePosix } from '../tools/paths.js';
 const SKIP_DIRS = new Set([
     '.git',
     '.agent',
@@ -41,8 +44,18 @@ const SIDECAR_GIT_EXCLUDES = [
     ':(exclude)coverage',
     ':(exclude).cache',
     ':(exclude).turbo',
+    ':(exclude).pytest_cache',
+    ':(exclude).mypy_cache',
+    ':(exclude).ruff_cache',
     ':(exclude)vendor',
+    ':(exclude)*.egg-info',
+    ':(exclude)*.dist-info',
 ];
+/** Return true if a directory name should be excluded from workspace snapshots and tree digests. */
+export function isSkippedDirName(name) {
+    const lower = name.toLowerCase();
+    return SKIP_DIRS.has(name) || lower.endsWith('.egg-info') || lower.endsWith('.dist-info');
+}
 const MAX_SNAPSHOT_FILES = 3000;
 const MAX_SNAPSHOT_SINGLE_FILE_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_TOTAL_CONTENT_BYTES = 8 * 1024 * 1024;
@@ -75,10 +88,16 @@ const EXCLUDED_DIFF_EXTENSIONS = new Set([
     '.woff2',
     '.ttf',
 ]);
-export function normalizeRepoPath(p) {
-    return p.replace(/\\/g, '/').replace(/^\.\//, '');
+export function normalizeRepoPath(p, workspaceRoot) {
+    return toRepoRelativePosix(p, workspaceRoot ?? process.cwd());
+}
+export function isIgnoredWorkspaceArtifact(relPath) {
+    const parts = relPath.replace(/\\/g, '/').split('/');
+    return parts.some(isSkippedDirName) || /\.(?:pyc|pyo)$/i.test(relPath);
 }
 export function isExcludedDiffArtifact(relPath) {
+    if (isIgnoredWorkspaceArtifact(relPath))
+        return true;
     const norm = normalizeRepoPath(relPath).toLowerCase();
     const base = path.posix.basename(norm);
     if (EXCLUDED_DIFF_BASENAMES.has(base))
@@ -88,9 +107,89 @@ export function isExcludedDiffArtifact(relPath) {
     const ext = path.posix.extname(base);
     if (EXCLUDED_DIFF_EXTENSIONS.has(ext))
         return true;
+    if (/(^|\/)[^/]+\.(egg-info|dist-info)(\/|$)/.test(norm))
+        return true;
     if (norm.includes('/__snapshots__/') || norm.endsWith('.snap'))
         return true;
     return false;
+}
+export function isLegacyTestPath(rel) {
+    return /(^|\/)(tests?|__tests__|specs?)(\/|$)|\.(test|spec)\.[^/]+$|(^|\/)test[^/]*\.py$|_(?:test|spec)\.(?:py|go|rb|rs)$/i.test(rel);
+}
+export function isContractPath(rel) {
+    return /(^|\/)(contracts?|schemas?|interfaces?|types|openapi|proto)(\/|\.|$)/i.test(rel);
+}
+export async function captureBaselineHashes(workspaceCwd, runDir) {
+    const manifestPath = path.join(runDir, 'baseline_hashes.json');
+    if (fs.existsSync(manifestPath))
+        return;
+    const manifest = { files: {}, tests: [] };
+    for (const [rel, absolute] of await collectWorkspaceFilesAsync(workspaceCwd, undefined, Infinity)) {
+        if (!isLegacyTestPath(rel) && !isContractPath(rel))
+            continue;
+        const hash = sha256File(absolute);
+        if (hash === null)
+            throw new Error(`Cannot hash baseline file: ${rel}`);
+        manifest.files[rel] = hash;
+        if (isLegacyTestPath(rel))
+            manifest.tests.push(rel);
+    }
+    writeFileAtomicSync(manifestPath, JSON.stringify(manifest, null, 2));
+}
+export function freezeContractHashes(workspaceCwd, runDir, paths) {
+    const target = path.join(runDir, 'frozen_hashes.json');
+    const hashes = fs.existsSync(target) ? JSON.parse(fs.readFileSync(target, 'utf8')) : {};
+    for (const rel of paths) {
+        const hash = sha256File(path.join(workspaceCwd, rel));
+        if (hash === null)
+            throw new Error(`Cannot freeze missing contract: ${rel}`);
+        hashes[rel] = hash;
+    }
+    writeFileAtomicSync(target, JSON.stringify(hashes, null, 2));
+}
+/** External frozen suites are read-only provenance, never repository mutation scope. */
+export function captureExternalBaselineHashes(runDir, paths) {
+    const target = path.join(runDir, 'external_baseline_hashes.json');
+    const hashes = fs.existsSync(target) ? JSON.parse(fs.readFileSync(target, 'utf8')) : {};
+    for (const absolute of paths) {
+        if (!path.isAbsolute(absolute))
+            throw new Error(`External contract must be an absolute path: ${absolute}`);
+        if (Object.hasOwn(hashes, absolute))
+            continue;
+        const hash = sha256File(absolute);
+        if (hash === null)
+            throw new Error(`Cannot hash external frozen contract: ${absolute}`);
+        hashes[absolute] = hash;
+    }
+    writeFileAtomicSync(target, JSON.stringify(hashes, null, 2));
+}
+export function verifyBaselineHashes(workspaceCwd, runDir, options) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'baseline_hashes.json'), 'utf8'));
+    const authorized = new Set((options.authorizedTestEdits ?? []).map((p) => normalizeRepoPath(p, workspaceCwd)));
+    const frozen = new Set((options.frozenPaths ?? []).map((p) => normalizeRepoPath(p, workspaceCwd)));
+    const protectedHashesPath = path.join(runDir, 'frozen_hashes.json');
+    const protectedHashes = fs.existsSync(protectedHashesPath)
+        ? JSON.parse(fs.readFileSync(protectedHashesPath, 'utf8')) : {};
+    const violations = Object.entries({ ...manifest.files, ...protectedHashes }).filter(([rel, hash]) => (frozen.has(rel) || (options.protectLegacyTests && manifest.tests.includes(rel) && !authorized.has(rel))) &&
+        sha256File(path.join(workspaceCwd, rel)) !== hash).map(([rel]) => rel);
+    const externalPath = path.join(runDir, 'external_baseline_hashes.json');
+    if (fs.existsSync(externalPath)) {
+        const external = JSON.parse(fs.readFileSync(externalPath, 'utf8'));
+        for (const [absolute, hash] of Object.entries(external))
+            if (sha256File(absolute) !== hash)
+                violations.push(absolute);
+    }
+    return violations;
+}
+/** Implementation placeholders must never become frozen contracts merely because P0 created them. */
+export function containsUnimplementedStub(workspaceCwd, rel) {
+    try {
+        return /\braise\s+NotImplementedError|\bthrow\s+new\s+Error\(['"](?:not implemented|TODO)|\b(?:async\s+)?def\s+[^\n]+:\s*(?:\n[ \t]+)?(?:pass|\.\.\.)(?:\s*(?:#.*)?)?$/im
+            .test(fs.readFileSync(path.join(workspaceCwd, rel), 'utf8'));
+    }
+    catch {
+        return true;
+    }
 }
 function runGit(args, cwd, timeoutMs = 10_000, signal) {
     if (signal?.aborted) {
@@ -172,11 +271,11 @@ async function captureSidecarTree(workspaceCwd, runDir, signal) {
     const hash = treeRes.stdout.trim();
     return hash || null;
 }
-async function collectWorkspaceFilesAsync(workspaceCwd, signal) {
+async function collectWorkspaceFilesAsync(workspaceCwd, signal, maxFiles = MAX_SNAPSHOT_FILES) {
     const map = new Map();
     const queue = [workspaceCwd];
     let visited = 0;
-    while (queue.length > 0 && map.size < MAX_SNAPSHOT_FILES) {
+    while (queue.length > 0 && map.size < maxFiles) {
         if (signal?.aborted)
             break;
         const dir = queue.shift();
@@ -188,13 +287,13 @@ async function collectWorkspaceFilesAsync(workspaceCwd, signal) {
             continue;
         }
         for (const entry of entries) {
-            if (signal?.aborted || map.size >= MAX_SNAPSHOT_FILES)
+            if (signal?.aborted || map.size >= maxFiles)
                 break;
             visited++;
             if (visited % 40 === 0) {
                 await new Promise((r) => setImmediate(r));
             }
-            if (SKIP_DIRS.has(entry.name))
+            if (isSkippedDirName(entry.name) || /\.(pyc|pyo)$/i.test(entry.name))
                 continue;
             const abs = path.join(dir, entry.name);
             if (entry.isDirectory()) {
@@ -329,6 +428,7 @@ function buildLineUnifiedDiff(relPath, oldText, newText) {
  *   unless `initGitIfMissing` is explicitly requested.
  */
 export async function inspectWorkspaceVcs(workspaceCwd, runDir, options) {
+    await captureBaselineHashes(workspaceCwd, runDir);
     if (!options?.forceSnapshotFallback && !options?.signal?.aborted) {
         const inside = await runGit(['rev-parse', '--is-inside-work-tree'], workspaceCwd, 3000, options?.signal);
         let isGit = inside.ok && inside.stdout.trim() === 'true';
@@ -410,6 +510,9 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
             const excludedStatLines = [];
             const statLines = [];
             let changedLines = 0;
+            let linesAdded = 0;
+            let linesDeleted = 0;
+            let productionChangedLines = 0;
             for (const line of numstatRes.stdout.split(/\r?\n/)) {
                 if (!line.trim())
                     continue;
@@ -419,17 +522,28 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
                 const addCount = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
                 const delCount = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
                 const rel = normalizeRepoPath(parts.slice(2).join('\t').trim());
+                if (isIgnoredWorkspaceArtifact(rel))
+                    continue;
                 if (!rel || rel === '.agent' || rel.startsWith('.agent/'))
                     continue;
-                changedFiles.push(rel);
                 const totalForFile = addCount + delCount;
                 const lineDesc = `${rel} (+${addCount}/-${delCount})`;
                 if (isExcludedDiffArtifact(rel)) {
+                    if (/(^|\/)[^/]+\.(egg-info|dist-info)(\/|$)/i.test(rel)) {
+                        continue;
+                    }
+                    changedFiles.push(rel);
                     excludedStatLines.push(`${lineDesc} [excluded lockfile/generated]`);
                     statLines.push(`${lineDesc} [excluded]`);
                 }
                 else {
+                    changedFiles.push(rel);
                     changedLines += totalForFile;
+                    linesAdded += addCount;
+                    linesDeleted += delCount;
+                    if (!isTestOrDocPath(rel)) {
+                        productionChangedLines += totalForFile;
+                    }
                     includedFiles.push(rel);
                     statLines.push(lineDesc);
                 }
@@ -458,9 +572,11 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
                     `\n\n[TRUNCATED: diff was ${rawDiff.length} chars > ${maxDiffChars} limit. Inspect remaining files with read_file/grep.]`
                 : rawDiff;
             return {
+                linesAdded, linesDeleted,
                 diffSha256,
                 changedFiles,
                 changedLines,
+                productionChangedLines,
                 statSummary: statLines.join('\n') || '(no changes)',
                 excludedStatLines,
                 diffText,
@@ -480,8 +596,13 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
     const statLines = [];
     const diffChunks = [];
     let changedLines = 0;
+    let linesAdded = 0;
+    let linesDeleted = 0;
+    let productionChangedLines = 0;
     let checked = 0;
     for (const rel of Array.from(allPaths).sort()) {
+        if (isIgnoredWorkspaceArtifact(rel))
+            continue;
         if (rel === '.agent' || rel.startsWith('.agent/'))
             continue;
         checked++;
@@ -513,6 +634,9 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
         }
         if ((prevEntry?.sha256 ?? null) === currHash)
             continue;
+        if (/(^|\/)[^/]+\.(egg-info|dist-info)(\/|$)/i.test(rel)) {
+            continue;
+        }
         changedFiles.push(rel);
         const oldText = prevEntry?.contentBase64
             ? Buffer.from(prevEntry.contentBase64, 'base64').toString('utf8')
@@ -524,7 +648,13 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
             statLines.push(`${lineDesc} [excluded]`);
         }
         else {
-            changedLines += added + removed;
+            const totalForFile = added + removed;
+            changedLines += totalForFile;
+            linesAdded += added;
+            linesDeleted += removed;
+            if (!isTestOrDocPath(rel)) {
+                productionChangedLines += totalForFile;
+            }
             statLines.push(lineDesc);
             diffChunks.push(diff);
         }
@@ -540,9 +670,11 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
             `\n\n[TRUNCATED: diff was ${rawDiff.length} chars > ${maxDiffChars} limit. Inspect remaining files with read_file/grep.]`
         : rawDiff;
     return {
+        linesAdded, linesDeleted,
         diffSha256,
         changedFiles,
         changedLines,
+        productionChangedLines,
         statSummary: statLines.join('\n') || '(no changes)',
         excludedStatLines,
         diffText,
@@ -554,8 +686,8 @@ export async function computePhaseDiff(workspaceCwd, runDir, vcsMode, baseRef, o
  * without an explicit unlock decision.
  */
 export function checkLockedContractViolations(changedFiles, lockedContractPaths, unlockedPaths = []) {
-    const lockedSet = new Set(lockedContractPaths.map(normalizeRepoPath));
-    const unlockedSet = new Set(Array.from(unlockedPaths, normalizeRepoPath));
+    const lockedSet = new Set(lockedContractPaths.map((p) => normalizeRepoPath(p)));
+    const unlockedSet = new Set(Array.from(unlockedPaths, (p) => normalizeRepoPath(p)));
     const violations = [];
     for (const raw of changedFiles) {
         const norm = normalizeRepoPath(raw);

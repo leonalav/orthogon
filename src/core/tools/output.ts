@@ -73,6 +73,24 @@ export function finalizeToolOutput(
   const spillHint = spillPath ? `; full output saved to ${spillPath}` : '';
 
   if (mode === 'head-tail') {
+    if (toolName === 'shell' && lines.length > 80) {
+      const selected = new Set<number>();
+      for (let i = 0; i < Math.min(30, lines.length); i++) selected.add(i);
+      for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) selected.add(i);
+      for (let i = 0; i < lines.length; i++) {
+        if (/FAILED\s|^E\s|^F[A-Z_]+|Traceback|Error:|AssertionError|short test summary|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*[1-9]/i.test(lines[i])) {
+          for (let j = Math.max(0, i - 2); j <= Math.min(lines.length - 1, i + 8); j++) selected.add(j);
+        }
+      }
+      // Reserve half the available budget for diagnostics, so install noise cannot crowd them out.
+      const important = [...selected].filter((i) => i >= 30 && i < lines.length - 40);
+      const diagnostics = important.map((i) => lines[i]).join('\n').slice(0, Math.floor(maxChars / 2));
+      const edgeBudget = Math.max(0, Math.floor((maxChars - diagnostics.length) / 2) - 150);
+      const head = lines.slice(0, 30).join('\n').slice(0, edgeBudget);
+      const tail = lines.slice(-40).join('\n').slice(-edgeBudget);
+      return { content: `${head}\n... [${lines.length} lines collapsed${spillHint}] ...\n${diagnostics}\n...\n${tail}`,
+        truncated: true, spillPath };
+    }
     const halfChars = Math.max(500, Math.floor(maxChars / 2));
     let head = output.slice(0, halfChars);
     let tail = output.slice(Math.max(halfChars, output.length - halfChars));

@@ -1,5 +1,5 @@
-import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Box, Text } from 'ink';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Box, type DOMElement, measureElement, Text } from 'ink';
 import type { ApprovalRequest, ApprovalResponse } from '../../core/agent.js';
 import type { CodeBlockItem } from '../../core/clipboard.js';
 import type { SlashCommandItem } from '../../core/commands.js';
@@ -51,7 +51,7 @@ import { type RevertAction, RevertBar } from '../components/RevertBar.js';
 import { Spinner } from '../components/Spinner.js';
 import { type AgentMode, StatusBar } from '../components/StatusBar.js';
 import { TasksBar } from '../components/TasksBar.js';
-import { TerminalInputContext, useTerminalMouse } from '../terminalInput.js';
+import { getMouseWheelDirection, TerminalInputContext, useTerminalMouse } from '../terminalInput.js';
 import { THEME } from '../theme.js';
 
 export type { ChatEntry };
@@ -310,6 +310,9 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
   onCancelCopy,
 }) => {
   const [scrollOffset, setScrollOffset] = useState(0);
+  const viewportRef = useRef<DOMElement>(null);
+  const contentRef = useRef<DOMElement>(null);
+  const windowInfoRef = useRef({ entryWindowSize: 0, totalEntries: 0 });
 
   const lastEntryId = entries[entries.length - 1]?.id ?? '';
   useEffect(() => {
@@ -317,7 +320,22 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
   }, [entries.length, lastEntryId]);
 
   const handleScrollTranscript = useCallback((deltaLines: number) => {
-    setScrollOffset((prev) => Math.max(0, Math.min(2000, prev + deltaLines)));
+    setScrollOffset((prev) => {
+      const nextRaw = prev + deltaLines;
+      if (nextRaw <= 0) return 0;
+      const { entryWindowSize: mounted, totalEntries } = windowInfoRef.current;
+      const allMounted = mounted >= totalEntries;
+      if (allMounted && viewportRef.current && contentRef.current) {
+        const vpH = measureElement(viewportRef.current).height;
+        const contentH = measureElement(contentRef.current).height;
+        if (vpH > 0 && contentH > 0) {
+          const extraRow = prev === 0 && deltaLines > 0 ? 1 : 0;
+          const maxScroll = Math.max(0, contentH - Math.max(1, vpH - extraRow));
+          return Math.max(0, Math.min(maxScroll, nextRaw));
+        }
+      }
+      return Math.max(0, Math.min(2000, nextRaw));
+    });
   }, []);
 
   const maxTitleLen = Math.max(16, termCols - 38);
@@ -347,6 +365,7 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
 
   // Keep default transcript rendering capped at 16 entries; expand up to all entries while scrolled up.
   const entryWindowSize = computeTranscriptWindowSize(scrollOffset, entries.length);
+  windowInfoRef.current = { entryWindowSize, totalEntries: entries.length };
   const visibleEntries = useMemo(
     () => (entryWindowSize > 0 ? entries.slice(-entryWindowSize) : []),
     [entries, entryWindowSize],
@@ -379,11 +398,11 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
   const terminalBridge = useContext(TerminalInputContext);
   useEffect(() => {
     if (!terminalBridge) return;
-    terminalBridge.setMouseTracking(Boolean(orchestratorTree));
+    terminalBridge.setMouseTracking(true);
     return () => {
       terminalBridge.setMouseTracking(false);
     };
-  }, [orchestratorTree, terminalBridge]);
+  }, [terminalBridge]);
 
   const treePanelWidth = Math.max(36, termCols - 2);
   const treeMetrics = useMemo(() => {
@@ -399,7 +418,21 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
   useTerminalMouse(
     useCallback(
       (ev) => {
-        if (!ev.pressed || ev.button !== 0 || !treeMetrics || !onOpenAgentInspector) return;
+        const wheel = getMouseWheelDirection(ev);
+        if (wheel !== null) {
+          handleScrollTranscript(wheel === 'up' ? 3 : -3);
+          return;
+        }
+        if (
+          !ev.pressed ||
+          ev.button !== 0 ||
+          orchestratorTreeCollapsed ||
+          !treeMetrics ||
+          treeMetrics.hitRegions.length === 0 ||
+          !onOpenAgentInspector
+        ) {
+          return;
+        }
         // Bottom stack from frameRows down: StatusBar(1) + Composer(3) + optional queued(1) + optional PlanApprovalBar
         const bottomStackRows =
           1 +
@@ -425,9 +458,18 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
           }
         }
       },
-      [frameRows, onOpenAgentInspector, pendingPlanApproval, queuedSteeringCount, treeMetrics],
+      [
+        frameRows,
+        handleScrollTranscript,
+        onOpenAgentInspector,
+        orchestratorTreeCollapsed,
+        pendingInterruptResume,
+        pendingPlanApproval,
+        queuedSteeringCount,
+        treeMetrics,
+      ],
     ),
-    Boolean(orchestratorTree && !inspectorOpen),
+    !inspectorOpen && !pendingPlanApproval,
   );
 
   return (
@@ -437,6 +479,7 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
       </Box>
 
       <Box
+        ref={viewportRef}
         flexGrow={1}
         flexShrink={1}
         minHeight={0}
@@ -447,6 +490,7 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
         justifyContent="flex-end"
       >
         <Box
+          ref={contentRef}
           flexShrink={0}
           flexDirection="column"
           gap={1}
@@ -471,12 +515,12 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
       {scrollOffset > 0 ? (
         <Box flexShrink={0} justifyContent="flex-end" paddingX={1}>
           <Text color={THEME.inkMuted}>
-            {`↑ scrolled (+${scrollOffset} lines · PgDn/Ctrl+D for bottom)`}
+            {`↑ scrolled (+${scrollOffset} lines · Wheel/PgDn/Ctrl+D for bottom)`}
           </Text>
         </Box>
       ) : null}
 
-      {orchestratorTree && inspectorState && onInspectorStateChange && onCloseAgentInspector ? (
+      {!pendingPlanApproval && orchestratorTree && inspectorState && onInspectorStateChange && onCloseAgentInspector ? (
         <Box flexShrink={0} paddingX={1}>
           <AgentInspectorView
             tree={orchestratorTree}
@@ -487,7 +531,7 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
             onClose={onCloseAgentInspector}
           />
         </Box>
-      ) : orchestratorTree ? (
+      ) : !pendingPlanApproval && orchestratorTree ? (
         <Box flexShrink={0} paddingX={1}>
           <OrchestratorTreePanel
             tree={orchestratorTree}
@@ -501,8 +545,10 @@ export const SessionScreen: React.FC<SessionScreenProps> = ({
       {pendingPlanApproval && onResolvePlanApproval ? (
         <Box flexShrink={0}>
           <PlanApprovalBar
+            key={pendingPlanApproval.runId}
             request={pendingPlanApproval}
             width={termCols}
+            maxHeight={Math.max(10, frameRows - 7)}
             onRespond={onResolvePlanApproval}
           />
         </Box>

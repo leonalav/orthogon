@@ -455,6 +455,14 @@ export const Composer = ({ mode, width, termRows = 24, isActive = true, isStream
                 onScrollTranscript?.(-8);
                 return;
             }
+            if (key.shift && key.upArrow) {
+                onScrollTranscript?.(3);
+                return;
+            }
+            if (key.shift && key.downArrow) {
+                onScrollTranscript?.(-3);
+                return;
+            }
         }
         if (paletteOpen && trigger) {
             if (key.escape) {

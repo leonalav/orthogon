@@ -117,6 +117,7 @@ function makeRunState(overrides: Partial<AgentRunState> = {}): AgentRunState {
     phases: [
       {
         phase_id: 'P0',
+        kind: 'mutation',
         index: 0,
         title: 'Core queue',
         is_phase_zero: true,
@@ -467,6 +468,7 @@ test('buildOrchestratorConversationContext includes prior chat turns, PLAN.md, a
     phases: [
       {
         phase_id: 'P0',
+        kind: 'mutation',
         title: 'Core queue',
         is_phase_zero: true,
         depends_on: [],
@@ -952,6 +954,7 @@ test('orchestrator preserves real chat sessionId (no shadowing), persists warm C
               phases: [
                 {
                   phase_id: 'P0',
+                  kind: 'mutation',
                   title: 'Create mod.js',
                   is_phase_zero: false,
                   depends_on: [],
@@ -1066,6 +1069,8 @@ test('orchestrator preserves real chat sessionId (no shadowing), persists warm C
 test('resumeAgentRun re-runs discovery when aborted/failed during DISCOVERING before phases exist', async (t) => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-disc-resume-'));
   t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(ws, 'README.md'), '# Demo\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'seed.js'), 'export const seed = 1;\n');
 
   const cfg = makeOrchConfig();
   let expCalls = 0;
@@ -1113,17 +1118,18 @@ test('resumeAgentRun re-runs discovery when aborted/failed during DISCOVERING be
             arguments: {
               sizing_tier: 'small',
               execution_strategy: 'per_plan',
-              rationale: 'Create out.txt.',
+              rationale: 'Create out.js.',
               locked_contract_paths: [],
               phases: [
                 {
                   phase_id: 'P0',
-                  title: 'Create out.txt',
+                  kind: 'mutation',
+                  title: 'Create out.js',
                   is_phase_zero: false,
                   depends_on: [],
-                  owned_paths: ['out.txt'],
-                  spec_summary: 'Write out.txt',
-                  acceptance_criteria: ['out.txt exists'],
+                  owned_paths: ['out.js'],
+                  spec_summary: 'Write out.js',
+                  acceptance_criteria: ['out.js exists'],
                   deterministic_checks: ['node -e "process.exit(0)"'],
                 },
               ],
@@ -1137,7 +1143,7 @@ test('resumeAgentRun re-runs discovery when aborted/failed during DISCOVERING be
       };
     }
     if (params.modelId === 'coder') {
-      fs.writeFileSync(path.join(ws, 'out.txt'), 'ok\n', 'utf8');
+      fs.writeFileSync(path.join(ws, 'out.js'), 'ok\n', 'utf8');
       return {
         text: '',
         thinking: '',
@@ -1146,7 +1152,7 @@ test('resumeAgentRun re-runs discovery when aborted/failed during DISCOVERING be
             id: 'po1',
             name: 'pass_over',
             arguments: {
-              implemented_criteria: { c1: 'out.txt:1' },
+              implemented_criteria: { c1: 'out.js:1' },
               commands_run: [{ command: 'node -e "process.exit(0)"', exit_code: 0 }],
               notes_for_verifier: 'Done',
             },
@@ -1170,7 +1176,7 @@ test('resumeAgentRun re-runs discovery when aborted/failed during DISCOVERING be
     () =>
       runAgentEngine({
         mode: 'orchestrator',
-        userGoal: 'Create out.txt',
+        userGoal: 'Create out.js',
         config: cfg,
         workspaceCwd: ws,
         effort: 'low',

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import React from 'react';
+import fs from 'node:fs';
 import { render } from 'ink';
 import { App } from './App.js';
 import { parseCliArgs, resolveCliSessionIntent } from './core/cliArgs.js';
 import { getActiveModel, loadConfig } from './core/config.js';
 import { getSupportedEfforts, reconcileEffort } from './core/effort.js';
-import { inspectWorkspace } from './core/workspace.js';
+import { expandTilde, inspectWorkspace } from './core/workspace.js';
 import {
   detectLogoProtocol,
   type LogoRenderMode,
@@ -49,9 +50,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  const workspace = inspectWorkspace(process.cwd());
-  const protocol = detectLogoProtocol(opts.logoMode as LogoRenderMode);
   const initialConfig = loadConfig();
+  let startupPath = process.cwd();
+  const remembered = initialConfig.recentWorkspaces[0];
+  if (remembered?.kind === 'local') {
+    try {
+      const rememberedPath = expandTilde(remembered.path);
+      if (fs.statSync(rememberedPath).isDirectory()) startupPath = rememberedPath;
+    } catch {
+      // A removed/unavailable workspace must not prevent startup.
+    }
+  }
+  const workspace = inspectWorkspace(startupPath);
+  const protocol = detectLogoProtocol(opts.logoMode as LogoRenderMode);
   const sessionIntent = resolveCliSessionIntent(opts, workspace.displayPath);
 
   if (opts.preview) {

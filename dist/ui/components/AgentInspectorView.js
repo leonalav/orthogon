@@ -1,7 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useMemo } from 'react';
 import { Box, Text, useInput } from 'ink';
-import { useTerminalMouse } from '../terminalInput.js';
+import { getMouseWheelDirection, useTerminalMouse } from '../terminalInput.js';
 import { THEME } from '../theme.js';
 import { getStatusColor, getStatusGlyph } from './hierarchyTreeLayout.js';
 export function isOutputExpandableRole(role) {
@@ -335,8 +335,32 @@ export const AgentInspectorView = ({ tree, state, width, maxHeight, onChangeStat
         }
         onChangeState(res.state);
     }, { isActive: true });
-    // Mouse support inside inspector: click left/right pane in double view to focus it
+    // Mouse support inside inspector: wheel scrolls focused/hovered pane, click focuses pane in double view
     useTerminalMouse((ev) => {
+        const wheel = getMouseWheelDirection(ev);
+        if (wheel !== null) {
+            const delta = wheel === 'up' ? 3 : -3;
+            const targetPane = state.layout === 'single'
+                ? 'left'
+                : sideBySide
+                    ? ev.col <= Math.floor(safeWidth / 2)
+                        ? 'left'
+                        : 'right'
+                    : state.focusedPane;
+            if (targetPane === 'left') {
+                onChangeState({
+                    ...state,
+                    scrollLeft: Math.max(0, Math.min(200, state.scrollLeft + delta)),
+                });
+            }
+            else {
+                onChangeState({
+                    ...state,
+                    scrollRight: Math.max(0, Math.min(200, state.scrollRight + delta)),
+                });
+            }
+            return;
+        }
         if (!ev.pressed || ev.button !== 0)
             return;
         if (state.layout === 'double' && sideBySide) {

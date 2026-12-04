@@ -9,10 +9,12 @@ import {
   deleteSessionFileHistory,
   type FileHistoryState,
   normalizeFileHistoryState,
+  sameWorkspacePath,
 } from './fileHistory.js';
 import type { LlmMessage } from './llm.js';
 import type { MediaAttachmentSummary } from './media.js';
 import { createEmptySessionUsage, type SessionUsageState } from './usage.js';
+import { expandTilde } from './workspace.js';
 
 export interface ChatEntry {
   id: string;
@@ -70,6 +72,18 @@ export interface ChatSessionSummary {
   messageCount: number;
   previewText: string;
   costUsd: number;
+}
+
+/** Match persisted local directories independently of display shortening or Windows casing. */
+export function matchesSessionWorkspace(
+  session: Pick<ChatSessionSummary, 'workspacePath'>,
+  workspacePath: string,
+): boolean {
+  if (!session.workspacePath || !workspacePath) return false;
+  if (session.workspacePath.startsWith('ssh://') || workspacePath.startsWith('ssh://')) {
+    return session.workspacePath === workspacePath;
+  }
+  return sameWorkspacePath(expandTilde(session.workspacePath), expandTilde(workspacePath));
 }
 
 export function getSessionsDir(): string {

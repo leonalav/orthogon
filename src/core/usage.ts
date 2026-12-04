@@ -251,3 +251,8 @@ export function formatTokenCount(count: number): string {
   if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
   return `${(count / 1_000_000).toFixed(2)}M`;
 }
+/** Cache reads are reported separately from uncached input by the providers. */
+export function cacheHitRate(inputTokens: number, cachedTokens: number): number {
+  const total = inputTokens + cachedTokens;
+  return total > 0 ? cachedTokens / total : 0;
+}

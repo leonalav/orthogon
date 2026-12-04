@@ -1,4 +1,31 @@
 import type { RunMode, SizingTier, VerifierTier } from './schema.js';
+import { builtinModules } from 'node:module';
+
+const STDLIB = new Set([...builtinModules.map((m) => m.replace(/^node:/, '')),
+  'zoneinfo', 'sqlite3', 'datetime', 'dataclasses', 'argparse', 'json', 'pathlib', 'typing',
+  'unittest', 'asyncio', 'threading', 'multiprocessing', 'concurrent', 'collections', 'itertools',
+  'functools', 'hashlib', 'heapq', 're', 'os', 'sys', 'time', 'tempfile', 'shutil', 'uuid',
+  'logging', 'tomllib', 'urllib', 'http', 'email', 'calendar', 'decimal', 'math', 'random',
+  'csv', 'subprocess', 'contextlib', 'enum', 'copy', 'io', 'pickle', 'socket', 'ssl', 'queue',
+  'statistics', 'struct', 'weakref', 'traceback', 'inspect', 'importlib', 'gzip', 'zipfile', 'textwrap']);
+
+export function needsDependencyResearch(goal: string, manifestDependencies: string[] = []): boolean {
+  if (/\b(?:only\s+(?:the\s+)?(?:python|node|go|rust)?\s*standard\s+library|stdlib[\s-]only|no\s+(?:external|third[- ]party)\s+(?:dependencies|packages|libraries))\b/i.test(goal)) return false;
+  const explicit = [...goal.matchAll(/(?:\b(?:import|install|require|dependency|package|library)\s+["'`]?|\busing\s+["'`])([@\w][\w./:@-]*)/gi)].map((m) => m[1]);
+  const named = goal.match(/\b(?:fastapi|django|flask|sqlalchemy|pydantic|react|express|nextjs|numpy|pandas|redis|celery|bullmq|prisma|drizzle)\b/gi) ?? [];
+  return [...manifestDependencies, ...explicit, ...named].some((name) =>
+    !STDLIB.has(name.toLowerCase().replace(/^node:/, '').split('.')[0]));
+}
+
+export function planningComplexity(goal: string, largeModules: Array<{ path: string; lines: number }>): {
+  minimumTier: 'small' | 'medium' | 'large'; refactoringHint: string | null;
+} {
+  const boundaries = [/persist|sqlite|database/i, /concurren|thread|async|parallel/i,
+    /multi.?tenan|tenant isolat/i, /versioned.?api|api.?version|backward.?compatib/i]
+    .filter((pattern) => pattern.test(goal)).length;
+  return { minimumTier: boundaries >= 3 ? 'large' : boundaries || largeModules.length ? 'medium' : 'small',
+    refactoringHint: largeModules.length ? `Consider splitting core modules above 450 LOC: ${largeModules.map((m) => m.path).join(', ')}.` : null };
+}
 
 export interface VerifierClassificationInput {
   mode: RunMode;
@@ -9,12 +36,15 @@ export interface VerifierClassificationInput {
   retryCount: number;
   changedFiles: string[];
   changedLines: number;
+  productionChangedLines?: number;
   diffText: string;
   lockedContractPaths: string[];
   deterministicPassed: boolean;
   allowSmallSkip?: boolean;
   maxMediumLines?: number;
   maxMediumFiles?: number;
+  mediumFirst?: boolean;
+  priorMediumRejection?: boolean;
 }
 
 export interface VerifierClassificationResult {
@@ -36,6 +66,19 @@ function normalizeRel(p: string): string {
 }
 
 /**
+ * Return true for test or documentation files so adding tests/README does not inflate
+ * production-code diff thresholds into `verifier_high`.
+ */
+export function isTestOrDocPath(relPath: string): boolean {
+  const norm = normalizeRel(relPath).toLowerCase();
+  if (norm.endsWith('.md')) return true;
+  if (/(^|\/)(tests?|__tests__|specs?|docs?)(\/|$)/.test(norm)) return true;
+  if (/\.(test|spec)\.[a-z0-9]+$/.test(norm)) return true;
+  if (/(^|\/)test_[^/]+\.py$/.test(norm)) return true;
+  return false;
+}
+
+/**
  * Deterministic `autoclassify` router deciding `skipped` | `medium` | `high`
  * before spawning an LLM verifier. Never wastes an LLM call for routing.
  */
@@ -49,12 +92,21 @@ export function classifyVerifierTier(
     };
   }
 
-  const maxMediumLines = input.maxMediumLines ?? 250;
+  const maxMediumLines = input.maxMediumLines ?? 400;
   const maxMediumFiles = input.maxMediumFiles ?? 6;
   const normalizedChanged = input.changedFiles.map(normalizeRel);
   const lockedSet = new Set(input.lockedContractPaths.map(normalizeRel));
+  const effectiveChangedLines = input.productionChangedLines ?? input.changedLines;
+  const productionChangedFiles = normalizedChanged.filter((f) => !isTestOrDocPath(f));
 
   const highReasons: string[] = [];
+  if (input.mediumFirst) {
+    if (input.isIntegrationPass || input.sizingTier === 'large' || input.priorMediumRejection) {
+      return { tier: 'high', reasons: [input.isIntegrationPass ? 'final_integration_verification' :
+        input.priorMediumRejection ? 'prior_medium_rejection' : 'large_tier'] };
+    }
+    return { tier: 'medium', reasons: ['standard_phase_verification'] };
+  }
 
   if (input.isIntegrationPass) {
     highReasons.push('final_integration_verification');
@@ -74,7 +126,7 @@ export function classifyVerifierTier(
   ) {
     highReasons.push('public_api_or_contract_changed');
   }
-  if (input.changedLines > maxMediumLines || normalizedChanged.length > maxMediumFiles) {
+  if (effectiveChangedLines > maxMediumLines || productionChangedFiles.length > maxMediumFiles) {
     highReasons.push('diff_size_threshold_exceeded');
   }
 
@@ -91,6 +143,8 @@ export function classifyVerifierTier(
     input.mode === 'orchestrator' &&
     input.sizingTier === 'small' &&
     input.deterministicPassed &&
+    normalizedChanged.length > 0 &&
+    input.changedLines > 0 &&
     normalizedChanged.length <= 2 &&
     input.changedLines <= 25
   ) {

@@ -1,3 +1,5 @@
+import { toRepoRelativePosix } from '../tools/paths.js';
+
 /**
  * Strict runtime types, Draft 2020-12 JSON Schema, and validators for
  * `/orchestrator` and `/plan` mode state manifests and agent payloads.
@@ -50,6 +52,10 @@ export interface PreexistingDirtyFile {
 }
 
 export interface WorkspaceState {
+  unlocked_contract_paths?: string[];
+  workspaceEnv?: import('./workspaceSnapshot.js').WorkspaceEnv;
+  scaffolded_paths?: Array<{ path: string; owner_phase_id: string }>;
+  authorized_test_edits?: string[];
   root_path: string;
   vcs_mode: VcsMode;
   branch_name?: string | null;
@@ -75,6 +81,8 @@ export interface PlanState {
 }
 
 export interface PhaseAttemptRecord {
+  lines_added?: number;
+  lines_deleted?: number;
   attempt: number;
   timestamp: string;
   diff_sha256: string;
@@ -87,9 +95,12 @@ export interface PhaseAttemptRecord {
   verifier_routing_reasons?: string[];
   verifier_verdict: VerifierVerdict;
   summary?: string;
+  blocking_defects?: VerifierDefect[];
+  attempt_ref?: string | null;
 }
 
 export interface PhaseState {
+  kind: 'mutation' | 'read_only';
   phase_id: string;
   index: number;
   title: string;
@@ -109,12 +120,15 @@ export interface PhaseState {
 }
 
 export interface IntegrationVerificationState {
+  deterministic_bounce_count?: number;
   required: boolean;
   status: IntegrationStatus;
   commands: string[];
   retries: number;
   max_retries: number;
   last_report_path?: string | null;
+  blocking_defects?: VerifierDefect[];
+  attempt_ref?: string | null;
 }
 
 export interface CircuitBreakerState {
@@ -136,6 +150,16 @@ export interface RoleTelemetry {
 }
 
 export interface TelemetryState {
+  has_unknown_cost?: boolean;
+  health?: {
+    cacheHitRateByRole: Record<string, number>;
+    verifierMediumShare: number;
+    linesAdded: number;
+    linesDeleted: number;
+    churnRatio: number;
+    deterministicBounceCount: number;
+    rejectionCategories: Record<string, number>;
+  };
   by_role: Record<string, RoleTelemetry>;
   total_cost_usd: number;
 }
@@ -149,6 +173,11 @@ export interface DeviationRecord {
 }
 
 export interface AgentRunState {
+  conversation_context?: string;
+  ownerResolution?: string;
+  userQuestion?: string;
+  missingInputs?: string[];
+  blockerSignatures?: string[];
   schema_version: '1.0.0';
   run_id: string;
   mode: RunMode;
@@ -172,6 +201,7 @@ export interface AgentRunState {
 }
 
 export interface OrchestratorPlanPhaseSpec {
+  kind: 'mutation' | 'read_only';
   phase_id: string;
   title: string;
   is_phase_zero: boolean;
@@ -183,6 +213,8 @@ export interface OrchestratorPlanPhaseSpec {
 }
 
 export interface OrchestratorPlanPayload {
+  scaffolded_paths?: Array<{ path: string; owner_phase_id: string }>;
+  authorized_test_edits?: string[];
   sizing_tier: Exclude<SizingTier, 'unclassified'>;
   execution_strategy: ExecutionStrategy;
   rationale: string;
@@ -246,9 +278,12 @@ export interface PlanReviewerOutput {
   }>;
 }
 
+export type VerifierDefectSeverity = 'blocking' | 'advisory' | 'warning';
+export type VerifierRetryBasis = 'unresolved_prior' | 'fix_regression' | 'new_advisory';
+
 export interface VerifierDefect {
   id: string;
-  severity: 'blocking' | 'warning';
+  severity: VerifierDefectSeverity;
   category:
     | 'bug'
     | 'missing_spec'
@@ -259,6 +294,7 @@ export interface VerifierDefect {
   location: string;
   description: string;
   required_fix: string;
+  retry_basis?: VerifierRetryBasis;
 }
 
 export interface VerifierOutput {
@@ -287,6 +323,29 @@ export interface EscalateBlockerPayload {
 export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; errors: string[] };
+
+export type OrchestratorDecision =
+  | { nextAction: 'block_needs_user'; userQuestion: string; missingInputs: string[] }
+  | { nextAction: 'retry_phase'; userQuestion?: string; missingInputs?: string[] }
+  | { nextAction: 'replan'; plan: OrchestratorPlanPayload; userQuestion?: string; missingInputs?: string[] };
+
+export function validateOrchestratorDecision(raw: unknown, options?: { allowUnlockedPaths?: Iterable<string>; workspaceRoot?: string }): ValidationResult<OrchestratorDecision> {
+  if (!raw || typeof raw !== 'object') return { ok: false, errors: ['decision: object required'] };
+  const value = raw as Record<string, unknown>;
+  if (value.nextAction === 'block_needs_user') {
+    if (typeof value.userQuestion !== 'string' || !value.userQuestion.trim() ||
+        !Array.isArray(value.missingInputs) || value.missingInputs.length === 0 ||
+        !value.missingInputs.every((v) => typeof v === 'string' && v.trim())) {
+      return { ok: false, errors: ['block_needs_user requires userQuestion and non-empty missingInputs'] };
+    }
+  } else if (value.nextAction === 'replan') {
+    const plan = validateOrchestratorPlanPayload(value.plan, options);
+    if (!plan.ok) return plan;
+  } else if (value.nextAction !== 'retry_phase') {
+    return { ok: false, errors: ['nextAction: retry_phase | replan | block_needs_user required'] };
+  }
+  return { ok: true, value: raw as OrchestratorDecision };
+}
 
 export const ORCHESTRATOR_STATE_JSON_SCHEMA = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -382,6 +441,8 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
   }
 
   const allowedRoot = [
+    'conversation_context',
+    'ownerResolution', 'userQuestion', 'missingInputs', 'blockerSignatures',
     'schema_version',
     'run_id',
     'mode',
@@ -404,6 +465,12 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
     'deviations',
   ] as const;
   checkAllowedKeys(raw, allowedRoot, 'root', errors);
+  for (const field of ['ownerResolution', 'userQuestion', 'conversation_context']) {
+    if (raw[field] !== undefined && typeof raw[field] !== 'string') errors.push(`${field}: string required`);
+  }
+  for (const field of ['missingInputs', 'blockerSignatures']) {
+    if (raw[field] !== undefined && !isStringArray(raw[field])) errors.push(`${field}: string[] required`);
+  }
 
   if (raw.schema_version !== '1.0.0') errors.push('root.schema_version: must be "1.0.0"');
   if (typeof raw.run_id !== 'string' || raw.run_id.length < 8) {
@@ -459,6 +526,8 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       raw.workspace,
       [
         'root_path',
+        'workspaceEnv', 'scaffolded_paths', 'authorized_test_edits',
+        'unlocked_contract_paths',
         'vcs_mode',
         'branch_name',
         'run_base_ref',
@@ -581,6 +650,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
         ph,
         [
           'phase_id',
+          'kind',
           'index',
           'title',
           'is_phase_zero',
@@ -603,6 +673,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       if (typeof ph.phase_id !== 'string' || !/^P[0-9]+$/.test(ph.phase_id)) {
         errors.push(`root.phases[${idx}].phase_id: must match ^P[0-9]+$`);
       }
+      if (ph.kind !== 'mutation' && ph.kind !== 'read_only') errors.push(`root.phases[${idx}].kind: mutation | read_only required`);
       if (!isIntMin(ph.index, 0)) errors.push(`root.phases[${idx}].index: int >= 0`);
       if (typeof ph.title !== 'string') errors.push(`root.phases[${idx}].title: string`);
       if (typeof ph.is_phase_zero !== 'boolean') {
@@ -644,6 +715,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
               'diff_sha256',
               'changed_files',
               'changed_lines',
+              'lines_added', 'lines_deleted',
               'locked_contract_violated',
               'deterministic_passed',
               'error_signature_sha256',
@@ -651,6 +723,8 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
               'verifier_routing_reasons',
               'verifier_verdict',
               'summary',
+              'blocking_defects',
+              'attempt_ref',
             ],
             `root.phases[${idx}].attempt_history[${aIdx}]`,
             errors,
@@ -693,6 +767,22 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
           ) {
             errors.push(`root.phases[${idx}].attempt_history[${aIdx}].verifier_verdict: invalid`);
           }
+          if (att.attempt_ref !== undefined && att.attempt_ref !== null && typeof att.attempt_ref !== 'string') {
+            errors.push(`root.phases[${idx}].attempt_history[${aIdx}].attempt_ref: string | null`);
+          }
+          if (att.blocking_defects !== undefined) {
+            if (!Array.isArray(att.blocking_defects)) {
+              errors.push(`root.phases[${idx}].attempt_history[${aIdx}].blocking_defects: array`);
+            } else {
+              att.blocking_defects.forEach((d, dIdx) => {
+                validateVerifierDefect(
+                  d,
+                  `root.phases[${idx}].attempt_history[${aIdx}].blocking_defects[${dIdx}]`,
+                  errors,
+                );
+              });
+            }
+          }
         });
       }
     });
@@ -703,7 +793,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
   } else {
     checkAllowedKeys(
       raw.integration_verification,
-      ['required', 'status', 'commands', 'retries', 'max_retries', 'last_report_path'],
+      ['required', 'status', 'commands', 'retries', 'max_retries', 'last_report_path', 'blocking_defects', 'attempt_ref', 'deterministic_bounce_count'],
       'root.integration_verification',
       errors,
     );
@@ -724,6 +814,19 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
     }
     if (!isIntMin(raw.integration_verification.max_retries, 0)) {
       errors.push('root.integration_verification.max_retries: int >= 0');
+    }
+    const integration = raw.integration_verification;
+    if (integration.attempt_ref !== undefined && integration.attempt_ref !== null && typeof integration.attempt_ref !== 'string') {
+      errors.push('root.integration_verification.attempt_ref: string | null');
+    }
+    if (integration.blocking_defects !== undefined) {
+      if (!Array.isArray(integration.blocking_defects)) {
+        errors.push('root.integration_verification.blocking_defects: array');
+      } else {
+        integration.blocking_defects.forEach((d, idx) =>
+          validateVerifierDefect(d, `root.integration_verification.blocking_defects[${idx}]`, errors),
+        );
+      }
     }
   }
 
@@ -770,7 +873,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
   if (!isPlainObject(raw.telemetry)) {
     errors.push('root.telemetry: required object');
   } else {
-    checkAllowedKeys(raw.telemetry, ['by_role', 'total_cost_usd'], 'root.telemetry', errors);
+    checkAllowedKeys(raw.telemetry, ['by_role', 'total_cost_usd', 'health', 'has_unknown_cost'], 'root.telemetry', errors);
     if (!isPlainObject(raw.telemetry.by_role)) {
       errors.push('root.telemetry.by_role: required object');
     } else {
@@ -832,8 +935,16 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
   return errors.length === 0 ? { ok: true, value: raw as unknown as AgentRunState } : { ok: false, errors };
 }
 
+function normalizeRelPath(p: string, workspaceRoot?: string): string {
+  if (workspaceRoot) {
+    try { return toRepoRelativePosix(p, workspaceRoot); } catch { /* external frozen paths remain absolute provenance */ }
+  }
+  return p.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 export function validateOrchestratorPlanPayload(
   raw: unknown,
+  options?: { allowUnlockedPaths?: Iterable<string>; workspaceRoot?: string },
 ): ValidationResult<OrchestratorPlanPayload> {
   const errors: string[] = [];
   if (!isPlainObject(raw)) {
@@ -857,6 +968,21 @@ export function validateOrchestratorPlanPayload(
   if (!isStringArray(raw.open_assumptions)) {
     errors.push('open_assumptions: string[] required');
   }
+  if (raw.authorized_test_edits !== undefined && !isStringArray(raw.authorized_test_edits)) {
+    errors.push('authorized_test_edits: string[] required');
+  }
+  if (raw.scaffolded_paths !== undefined) {
+    if (!Array.isArray(raw.scaffolded_paths)) errors.push('scaffolded_paths: array required');
+    else for (const entry of raw.scaffolded_paths) {
+      if (!isPlainObject(entry) || typeof entry.path !== 'string' || typeof entry.owner_phase_id !== 'string' ||
+          !Array.isArray(raw.phases) || !raw.phases.some((p) => isPlainObject(p) && p.phase_id === entry.owner_phase_id)) {
+        errors.push('scaffolded_paths: path and existing owner_phase_id required');
+      }
+      if (isPlainObject(entry) && isStringArray(raw.locked_contract_paths) && raw.locked_contract_paths.includes(String(entry.path))) {
+        errors.push('scaffolded_paths: unfinished scaffold cannot also be a frozen contract');
+      }
+    }
+  }
   if (!Array.isArray(raw.phases) || raw.phases.length === 0) {
     errors.push('phases: non-empty array required');
   } else {
@@ -876,6 +1002,7 @@ export function validateOrchestratorPlanPayload(
       if (typeof ph.title !== 'string' || !ph.title.trim()) {
         errors.push(`phases[${idx}].title: non-empty string required`);
       }
+      if (ph.kind !== 'mutation' && ph.kind !== 'read_only') errors.push(`phases[${idx}].kind: mutation | read_only required`);
       if (typeof ph.is_phase_zero !== 'boolean') {
         errors.push(`phases[${idx}].is_phase_zero: boolean required`);
       }
@@ -891,6 +1018,34 @@ export function validateOrchestratorPlanPayload(
       }
       if (!isStringArray(ph.deterministic_checks)) {
         errors.push(`phases[${idx}].deterministic_checks: string[] required`);
+      }
+    });
+
+    const lockedSet = isStringArray(raw.locked_contract_paths)
+      ? new Set(raw.locked_contract_paths.map((p) => normalizeRelPath(p, options?.workspaceRoot)))
+      : new Set<string>();
+    const allowedSet = new Set(Array.from(options?.allowUnlockedPaths ?? [], (p) => normalizeRelPath(p, options?.workspaceRoot)));
+
+    raw.phases.forEach((ph, idx) => {
+      if (!isPlainObject(ph)) return;
+      if (typeof ph.phase_id === 'string' && isStringArray(ph.depends_on)) {
+        for (const dep of ph.depends_on) {
+          if (dep === ph.phase_id) {
+            errors.push(`phases[${idx}].depends_on: phase "${ph.phase_id}" cannot depend on itself`);
+          } else if (!seenIds.has(dep)) {
+            errors.push(`phases[${idx}].depends_on: unknown phase "${dep}"`);
+          }
+        }
+      }
+      if (ph.is_phase_zero === false && isStringArray(ph.owned_paths)) {
+        for (const owned of ph.owned_paths) {
+          const norm = normalizeRelPath(owned, options?.workspaceRoot);
+          if (lockedSet.has(norm) && !allowedSet.has(norm)) {
+            errors.push(
+              `phases[${idx}].owned_paths: "${norm}" is also in locked_contract_paths; unlock it or remove it from non-Phase-0 phase "${String(ph.phase_id ?? idx)}"`,
+            );
+          }
+        }
       }
     });
   }
@@ -979,8 +1134,8 @@ export function validatePlanReviewerOutput(raw: unknown): ValidationResult<PlanR
   if (!isPlainObject(raw.grounding_check) || !isStringArray(raw.grounding_check.ungrounded_references)) {
     errors.push('grounding_check.ungrounded_references: string[] required');
   }
-  if (!Array.isArray(raw.stress_test_failure_modes) || raw.stress_test_failure_modes.length < 3) {
-    errors.push('stress_test_failure_modes: array with at least 3 concrete failure modes required');
+  if (!Array.isArray(raw.stress_test_failure_modes)) {
+    errors.push('stress_test_failure_modes: array required');
   } else {
     raw.stress_test_failure_modes.forEach((fm, idx) => {
       if (!isPlainObject(fm)) {
@@ -1027,6 +1182,32 @@ const VALID_DEFECT_CATEGORIES = new Set<string>([
   'wiring',
 ]);
 
+const VALID_DEFECT_SEVERITIES = new Set<string>(['blocking', 'advisory', 'warning']);
+const VALID_RETRY_BASES = new Set<string>(['unresolved_prior', 'fix_regression', 'new_advisory']);
+
+function validateVerifierDefect(d: unknown, prefix: string, errors: string[]): void {
+  if (!isPlainObject(d)) {
+    errors.push(`${prefix}: object required`);
+    return;
+  }
+  if (typeof d.id !== 'string') errors.push(`${prefix}.id: string`);
+  if (typeof d.severity !== 'string' || !VALID_DEFECT_SEVERITIES.has(d.severity)) {
+    errors.push(`${prefix}.severity: "blocking" | "advisory" | "warning"`);
+  }
+  if (typeof d.category !== 'string' || !VALID_DEFECT_CATEGORIES.has(d.category)) {
+    errors.push(`${prefix}.category: invalid`);
+  }
+  if (typeof d.location !== 'string') errors.push(`${prefix}.location: string`);
+  if (typeof d.description !== 'string') errors.push(`${prefix}.description: string`);
+  if (typeof d.required_fix !== 'string') errors.push(`${prefix}.required_fix: string`);
+  if (
+    d.retry_basis !== undefined &&
+    (typeof d.retry_basis !== 'string' || !VALID_RETRY_BASES.has(d.retry_basis))
+  ) {
+    errors.push(`${prefix}.retry_basis: "unresolved_prior" | "fix_regression" | "new_advisory"`);
+  }
+}
+
 export function validateVerifierOutput(raw: unknown): ValidationResult<VerifierOutput> {
   const errors: string[] = [];
   if (!isPlainObject(raw)) {
@@ -1058,20 +1239,7 @@ export function validateVerifierOutput(raw: unknown): ValidationResult<VerifierO
     errors.push('defects: array required');
   } else {
     raw.defects.forEach((d, idx) => {
-      if (!isPlainObject(d)) {
-        errors.push(`defects[${idx}]: object required`);
-        return;
-      }
-      if (typeof d.id !== 'string') errors.push(`defects[${idx}].id: string`);
-      if (d.severity !== 'blocking' && d.severity !== 'warning') {
-        errors.push(`defects[${idx}].severity: "blocking" | "warning"`);
-      }
-      if (typeof d.category !== 'string' || !VALID_DEFECT_CATEGORIES.has(d.category)) {
-        errors.push(`defects[${idx}].category: invalid`);
-      }
-      if (typeof d.location !== 'string') errors.push(`defects[${idx}].location: string`);
-      if (typeof d.description !== 'string') errors.push(`defects[${idx}].description: string`);
-      if (typeof d.required_fix !== 'string') errors.push(`defects[${idx}].required_fix: string`);
+      validateVerifierDefect(d, `defects[${idx}]`, errors);
     });
   }
   if (raw.escalation_reason !== null && typeof raw.escalation_reason !== 'string') {
