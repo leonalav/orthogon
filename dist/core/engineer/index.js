@@ -1,0 +1,489 @@
+import fs from 'node:fs';
+import { draftEvidenceKinds, EngineerDraft, IMPROVE_PROMPT, SAFE_DRAFT_PROMPT } from './draft.js';
+import { bindOutputRoot, runEngineerSession } from './session.js';
+import { getSupportedEfforts, reconcileEffort } from '../effort.js';
+import { EngineerReview, reviewEvidenceKinds } from './review.js';
+import { withRunLease } from '../orchestrator/runLease.js';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { captureHandIn } from './handIn.js';
+import { geometryAdapter, geometryQueries, geometryResult } from './geometry.js';
+import { selectLog } from './log.js';
+import { failure, paginate, sha256 } from './pagination.js';
+import { createPdfAdapter, runEngineerHelper } from './pdf.js';
+import { findRevisionHints, linkMailThreads } from './revisions.js';
+import { imageAdapter, VisualReader, visualFormat } from './visual.js';
+import { csvAdapter, recalculateWorkbook, selectCells, workbookAdapter } from './spreadsheet.js';
+import { analyzeSource, isSourceExtension } from './source.js';
+import { physicalLines } from './text.js';
+import { RunEvidence, READ_FILES_PROMPT, OMISSIONS_PROMPT } from './evidence.js';
+import { createEngineerTools } from './tools.js';
+import { EngineerChecks } from './checks.js';
+const mediaTypes = {
+    '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.tsv': 'text/tab-separated-values',
+    '.log': 'text/plain', '.json': 'application/json', '.yaml': 'application/yaml', '.yml': 'application/yaml',
+    '.py': 'text/x-python', '.js': 'text/javascript', '.jsx': 'text/javascript', '.cjs': 'text/javascript', '.mjs': 'text/javascript',
+    '.ts': 'text/typescript', '.tsx': 'text/typescript', '.cts': 'text/typescript', '.mts': 'text/typescript',
+    '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp', '.gif': 'image/gif', '.tif': 'image/tiff', '.tiff': 'image/tiff',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12', '.xls': 'application/vnd.ms-excel',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.eml': 'message/rfc822', '.dxf': 'application/dxf', '.dwg': 'image/vnd.dwg', '.ifc': 'application/x-step', '.zip': 'application/zip',
+    '.ply': 'application/ply', '.fcstd': 'application/x-freecad', '.step': 'application/step', '.stp': 'application/step',
+};
+const textExtensions = new Set(['.txt', '.md', '.csv', '.tsv', '.log', '.json', '.yaml', '.yml']);
+const unsupportedSolid = ({ relativePath }) => ({
+    status: 'unsupported', records: [],
+    diagnostics: [{ message: `${path.extname(relativePath).toUpperCase()} geometry is unavailable. Export an IFC, or use a supplied PDF or image view for visual evidence.` }],
+});
+const defaultAdapters = {
+    '.pdf': createPdfAdapter({ visual: true }), '.csv': csvAdapter, '.xlsx': workbookAdapter,
+    '.xlsm': workbookAdapter, '.xls': workbookAdapter,
+    '.dxf': geometryAdapter('dxf'), '.ifc': geometryAdapter('ifc'), '.ply': geometryAdapter('ply'),
+    '.fcstd': unsupportedSolid, '.step': unsupportedSolid, '.stp': unsupportedSolid,
+    '.dwg': () => ({ status: 'unsupported', records: [],
+        diagnostics: [{ message: 'DWG conversion is unavailable. Index a supplied PDF or image view for drawing evidence.' }] }),
+    '.docx': async ({ bytes }) => JSON.parse((await runEngineerHelper('word.py', bytes, [])).toString('utf8')),
+    '.eml': async ({ bytes }) => JSON.parse((await runEngineerHelper('mail.py', bytes, [])).toString('utf8')),
+};
+const extractText = async ({ bytes, relativePath }) => {
+    let text;
+    try {
+        text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    }
+    catch {
+        return { status: 'failed', diagnostics: [{ message: 'Invalid UTF-8. Re-export this text file as UTF-8 and scan again.' }], records: [] };
+    }
+    const extension = path.extname(relativePath).toLowerCase();
+    const lines = physicalLines(text);
+    const analysis = isSourceExtension(extension) || extension === '.json'
+        ? await analyzeSource(relativePath, bytes, text, lines) : { diagnostics: [] };
+    const headings = ['.md', '.txt'].includes(extension)
+        ? lines.flatMap((line, index) => {
+            const match = /^(#{1,6})[ \t]+([^\r\n]+)/.exec(line);
+            return match ? [{ title: match[2].replace(/[ \t]+#+[ \t]*$/, '').trim(), level: match[1].length, start: index + 1 }] : [];
+        }) : [];
+    const sections = headings.map(({ start, ...heading }, index) => ({
+        ...heading, lines: [start, (headings[index + 1]?.start ?? lines.length + 1) - 1],
+    }));
+    return {
+        status: analysis.diagnostics.length ? 'partial' : 'extracted', lineCount: lines.length,
+        headings: headings.length ? headings.map(heading => heading.title) : undefined,
+        sections: sections.length ? sections : undefined, ...analysis,
+        records: lines.map((line, index) => ({ kind: 'text', locator: { line: index + 1 }, text: line })),
+    };
+};
+async function* scan(directory, relative, runDir, inputAllowed) {
+    for (const child of await fsp.readdir(directory, { withFileTypes: true })) {
+        const absolutePath = path.join(directory, child.name);
+        if (absolutePath === runDir || (inputAllowed && !inputAllowed(absolutePath)))
+            continue;
+        const relativePath = relative + child.name;
+        if (child.isDirectory())
+            yield* scan(absolutePath, relativePath + '/', runDir, inputAllowed);
+        else
+            yield { relativePath, load: child.isFile() ? () => fsp.readFile(absolutePath) : undefined };
+    }
+}
+async function convert(file, adapters) {
+    const { relativePath } = file;
+    const extension = path.extname(file.adapterName ?? relativePath).toLowerCase();
+    const attachment = file.attachment;
+    const id = sha256(attachment ? JSON.stringify(['attachment', attachment.parentFileId, attachment.mimePart]) : relativePath).slice(0, 24);
+    const sourceFile = isSourceExtension(extension);
+    const mediaType = Object.hasOwn(mediaTypes, extension) ? mediaTypes[extension]
+        : attachment?.mediaType ?? (sourceFile ? 'text/plain' : 'application/octet-stream');
+    let bytes;
+    let result;
+    try {
+        if (!file.load) {
+            result = { status: 'unsupported', diagnostics: [{ message: 'Scan a regular file. Symbolic links and special files are not followed.' }], records: [] };
+        }
+        else {
+            bytes = await file.load();
+            const adapter = Object.hasOwn(adapters, extension) ? adapters[extension]
+                : Object.hasOwn(defaultAdapters, extension) ? defaultAdapters[extension]
+                    : visualFormat(mediaType) ? imageAdapter : textExtensions.has(extension) || sourceFile ? extractText : undefined;
+            result = adapter ? await adapter({ relativePath: file.adapterName ?? relativePath, bytes }) : {
+                status: 'unsupported', diagnostics: [{ message: 'No adapter for this format. Provide a supported export or inspect the original.' }], records: [],
+            };
+        }
+    }
+    catch (error) {
+        const code = error.code;
+        const message = bytes
+            ? error instanceof Error ? error.message : 'Adapter failed. Check the original file and parser installation.'
+            : 'Unable to read file' + (code ? ' (' + code + ')' : '') + '. Check permissions and scan again.';
+        result = { status: 'failed', diagnostics: [{ message }], records: [] };
+    }
+    const { records, attachments, symbols, ...metadata } = result;
+    if (attachments?.length && (file.depth ?? 0) >= 8) {
+        metadata.status = 'partial';
+        metadata.diagnostics.push({ message: 'Nested email attachments exceed the supported depth.' });
+    }
+    const allRecords = [...records, ...metadata.diagnostics.map(({ message, locator }) => ({
+            kind: 'diagnostic', text: message, locator,
+        }))];
+    if (metadata.pageCount !== undefined) {
+        const pageNumber = ({ locator }) => locator && 'page' in locator ? locator.page : 0;
+        allRecords.sort((a, b) => pageNumber(a) - pageNumber(b));
+    }
+    return {
+        entry: { id, relativePath, sha256: bytes ? sha256(bytes) : null, mediaType, byteSize: bytes?.length ?? null,
+            ...metadata, attachment, symbols: symbols?.map(symbol => ({ ...symbol, fileId: id,
+                id: sha256(JSON.stringify([id, symbol.kind, symbol.lines, symbol.startColumn, symbol.endColumn])).slice(0, 24),
+            })) },
+        records: allRecords,
+        original: attachment || visualFormat(mediaType) || ['.xlsx', '.log'].includes(extension) ? bytes : undefined,
+        attachments: (file.depth ?? 0) < 8 ? attachments : undefined,
+    };
+}
+export async function setupEngineer({ root, runDir, task, adapters = {}, additionalFiles = [], signal, inputAllowed }) {
+    signal?.throwIfAborted();
+    const inputRoot = root === undefined ? undefined : await fsp.realpath(root);
+    // The run directory is write-once. The map is published last and serves as the completion marker.
+    await fsp.mkdir(runDir, { mode: 0o700 });
+    runDir = await fsp.realpath(runDir);
+    const files = [];
+    if (inputRoot !== undefined) {
+        for await (const entry of scan(inputRoot, '', runDir, inputAllowed)) {
+            signal?.throwIfAborted();
+            files.push(entry);
+        }
+    }
+    const existing = new Set(files.map(file => file.relativePath));
+    for (const { relativePath, bytes } of additionalFiles) {
+        if (existing.has(relativePath))
+            throw new Error('Duplicate engineering input: ' + relativePath);
+        existing.add(relativePath);
+        files.push({ relativePath, load: () => bytes });
+    }
+    files.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
+    const entries = [];
+    const digests = [];
+    async function save(file) {
+        signal?.throwIfAborted();
+        const { entry, records, original, attachments } = await convert(file, adapters);
+        signal?.throwIfAborted();
+        entries.push(entry);
+        const serialized = JSON.stringify(records);
+        digests.push(sha256(serialized));
+        await fsp.writeFile(path.join(runDir, entry.id + '.json'), serialized, { flag: 'wx' });
+        if (original)
+            await fsp.writeFile(path.join(runDir, entry.id + '.source'), original, { flag: 'wx', mode: 0o600 });
+        for (const { encoded, ...attachment } of attachments ?? []) {
+            const basename = attachment.name.split(/[\\/]/).at(-1) || 'attachment';
+            const extension = path.extname(basename) || { 'text/plain': '.txt', 'text/csv': '.csv',
+                'application/pdf': '.pdf', 'message/rfc822': '.eml' }[attachment.mediaType] || '';
+            await save({
+                relativePath: entry.relativePath + '::' + attachment.mimePart + '/' + encodeURIComponent(basename),
+                adapterName: path.extname(basename) ? basename : basename + extension,
+                attachment: { ...attachment, parentFileId: entry.id },
+                depth: (file.depth ?? 0) + 1,
+                load: () => Buffer.from(encoded, 'base64'),
+            });
+        }
+    }
+    for (const file of files)
+        await save(file);
+    signal?.throwIfAborted();
+    const mailRevisions = linkMailThreads(entries);
+    const map = { version: 1, files: entries, revisions: [...findRevisionHints(entries), ...mailRevisions] };
+    const prefix = JSON.stringify(map);
+    const handIn = captureHandIn(task);
+    const snapshot = sha256(JSON.stringify([prefix, digests]));
+    await fsp.writeFile(path.join(runDir, 'run.json'), JSON.stringify({ snapshot, handIn, digests }), { flag: 'wx' });
+    const temporaryMap = path.join(runDir, 'file-map.tmp');
+    await fsp.writeFile(temporaryMap, prefix, { flag: 'wx' });
+    await fsp.rename(temporaryMap, path.join(runDir, 'file-map.json'));
+    return openEngineer(runDir);
+}
+function freeze(value) {
+    if (value && typeof value === 'object') {
+        for (const child of Object.values(value))
+            freeze(child);
+        Object.freeze(value);
+    }
+    return value;
+}
+function readRange(range, count) {
+    return count !== undefined && Array.isArray(range) && range.length === 2
+        && range.every(Number.isSafeInteger) && range[0] >= 1 && range[0] <= range[1] && range[1] <= count;
+}
+// Keep offsets in the original extraction, including characters whose full lowercase expands.
+function foldForSearch(value) {
+    return value.replace(/[\p{Lu}\p{Lt}ς]/gu, character => {
+        if (character === 'ς')
+            return 'σ';
+        const lower = character.toLowerCase();
+        return lower.length === character.length ? lower : character;
+    });
+}
+export function openEngineer(runDir) {
+    return new EngineerIndex(path.resolve(runDir));
+}
+export class EngineerIndex {
+    runDir;
+    promptPrefix;
+    fileMap;
+    handIn;
+    snapshot;
+    digests;
+    visual;
+    evidence;
+    checks;
+    draft;
+    review;
+    constructor(runDir) {
+        this.runDir = runDir;
+        this.visual = new VisualReader(runDir);
+        this.promptPrefix = fs.readFileSync(path.join(runDir, 'file-map.json'), 'utf8');
+        this.fileMap = freeze(JSON.parse(this.promptPrefix));
+        const { snapshot, handIn, digests } = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+        const recordDigests = digests ?? this.fileMap.files.map(file => sha256(fs.readFileSync(path.join(runDir, file.id + '.json'))));
+        if (sha256(JSON.stringify([this.promptPrefix, recordDigests])) !== snapshot)
+            throw new Error('Engineering source snapshot mismatch.');
+        this.digests = new Map(this.fileMap.files.map((file, i) => [file.id, recordDigests[i]]));
+        this.snapshot = snapshot;
+        this.handIn = freeze(handIn);
+        this.evidence = new RunEvidence(runDir, snapshot, this.fileMap.files, id => this.records(id), id => this.visual.evidence(id));
+        const parse = (relativePath, bytes) => convert({ relativePath, load: () => bytes }, {});
+        this.checks = new EngineerChecks(runDir, this, parse);
+        this.draft = new EngineerDraft(runDir, this, this.checks, parse);
+        this.review = new EngineerReview(runDir, this, this.draft, parse);
+    }
+    governing(fileId, reason) { return this.evidence.governing(fileId, reason); }
+    saveFact(input, signal) { return this.evidence.saveFact(input, signal); }
+    saveRule(input, signal) { return withRunLease(this.runDir, () => this.evidence.saveRule(input, signal)); }
+    evidenceRecords(kind) { return kind === 'checks' ? Promise.resolve(this.checks.records()) : this.evidence.listRecords(kind); }
+    readEvidence(kind, options = {}) {
+        const isReview = reviewEvidenceKinds.includes(kind);
+        if (kind === 'checks' || kind === 'manifest' || isReview || draftEvidenceKinds.includes(kind)) {
+            const values = kind === 'checks' ? this.checks.records() : kind === 'manifest' ? [this.checks.manifest()]
+                : isReview ? this.review.records(kind) : this.draft.records(kind);
+            const slices = values.map((value, recordIndex) => {
+                const text = JSON.stringify(value);
+                return { fileId: kind, recordIndex, record: { kind: 'text', text }, start: 0, end: text.length };
+            });
+            return Promise.resolve(paginate(slices, this.key([kind, values]), options.continuation, options.budget));
+        }
+        return this.evidence.read(kind, options);
+    }
+    check(root, definition, signal) {
+        return withRunLease(this.runDir, () => this.checks.check(root, definition, signal));
+    }
+    guard(root, options = {}) {
+        return withRunLease(this.runDir, () => {
+            const review = this.review.handIn(root);
+            const issues = [...(options.issues ?? []), ...this.draft.issues(root), ...(review?.openBlockers.map(item => 'Open review blocker: ' + item.id) ?? [])];
+            return this.checks.guard(root, { issues, review, signal: options.signal });
+        });
+    }
+    draftAction(root, action, signal) { return this.draft.run(root, action, signal); }
+    draftStatus(root) { return this.draft.status(root); }
+    deliverableFiles(root) { return this.draft.files(root); }
+    runReview(root, options) { return this.review.run(root, options); }
+    runReviewLoop(root, options) { return this.review.loop(root, options); }
+    runFix(root, findingId, options) { return this.review.fix(root, findingId, options); }
+    reviewStatus(root) { return this.review.status(root); }
+    reviewOperand(root, operand) { return this.checks.operand(root, operand); }
+    scopedEvidence(directory) {
+        return new RunEvidence(directory, this.snapshot, this.fileMap.files, id => this.records(id), id => this.visual.evidence(id));
+    }
+    reviewReadTools(evidence) {
+        return createEngineerTools(this, { readEvidence: evidence }).filter(tool => ['engineer_map', 'engineer_search', 'engineer_geometry', 'engineer_read'].includes(tool.name));
+    }
+    runDeliveryModel(root, options, hasRules) {
+        const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => !['engineer_governing', 'engineer_rule', 'engineer_fact', 'engineer_draft', 'engineer_check', 'engineer_guard'].includes(tool.name) &&
+            (hasRules || tool.name !== 'engineer_evidence'));
+        tools.push({
+            name: 'engineer_write_output',
+            description: 'Write the completed deliverable at its exact required path using base64 bytes.',
+            inputSchema: { type: 'object', properties: { path: { type: 'string' }, data: { type: 'string' } },
+                required: ['path', 'data'], additionalProperties: false },
+            activityKind: 'edit', isReadOnly: () => false, isConcurrencySafe: () => false,
+            execute: async (input, context) => {
+                try {
+                    const sha256 = await this.draft.writeDeliverable(root, input.path, input.data, context.signal);
+                    return { output: JSON.stringify({ sha256 }), activityTitle: 'Write deliverable' };
+                }
+                catch (error) {
+                    return { output: JSON.stringify({ error: error.message }), isError: true, activityTitle: 'Write deliverable' };
+                }
+            },
+        });
+        const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
+        const prompt = 'Complete the deliverables. Read the deciding sources and write the completed files to the exact required paths.';
+        return runEngineerSession(this, root, prompt + (hasRules ? ' Read the recorded Rules list before producing outputs.' : ''), bindOutputRoot(tools, root), 'executor', effort, options);
+    }
+    runDraftModel(root, stage, options) {
+        const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => stage === 'safe-draft'
+            ? !['engineer_governing', 'engineer_rule', 'engineer_fact'].includes(tool.name)
+            : !['engineer_governing', 'engineer_rule', 'engineer_fact', 'engineer_check', 'engineer_guard'].includes(tool.name));
+        const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
+        return runEngineerSession(this, root, stage === 'safe-draft' ? SAFE_DRAFT_PROMPT : IMPROVE_PROMPT, bindOutputRoot(tools, root), 'executor', effort, options);
+    }
+    runSourceModel(root, stage, options) {
+        const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => !['engineer_draft', 'engineer_check', 'engineer_guard'].includes(tool.name));
+        const supported = getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId);
+        const effort = stage === 'read' ? supported.at(-1) ?? 'auto' : reconcileEffort('medium', supported);
+        return runEngineerSession(this, root, stage === 'read' ? READ_FILES_PROMPT : OMISSIONS_PROMPT, tools, 'executor', effort, options);
+    }
+    async readAndReview(model, vision) {
+        const tools = createEngineerTools(this, { vision });
+        const shared = { prefix: this.promptPrefix, task: this.handIn.task, tools };
+        await model({ ...shared, stage: 'read', effort: 'deep', prompt: READ_FILES_PROMPT });
+        await model({ ...shared, stage: 'omissions', effort: 'normal', prompt: OMISSIONS_PROMPT });
+    }
+    records(fileId) {
+        const bytes = fs.readFileSync(path.join(this.runDir, fileId + '.json'));
+        if (sha256(bytes) !== this.digests.get(fileId))
+            throw new Error('Extracted source digest mismatch.');
+        return JSON.parse(bytes.toString('utf8'));
+    }
+    requireFile(fileId) {
+        const file = this.fileMap.files.find(entry => entry.id === fileId);
+        if (!file)
+            throw new Error('Unknown file ID. Consult the engineering file map.');
+        return file;
+    }
+    render(request) {
+        return this.visual.render(this.requireFile(request.fileId), request);
+    }
+    inspect(cropId, question, vision, confirm, signal) {
+        return this.visual.inspect(cropId, question, vision, confirm, signal);
+    }
+    visualEvidence(id) {
+        return this.visual.evidence(id);
+    }
+    async sweep(fileId, vision, signal) {
+        const result = await this.visual.sweep(this.requireFile(fileId), this.records(fileId), vision, signal);
+        this.evidence.recordSweep(result);
+        return result;
+    }
+    sweepEvidence(id) {
+        return this.visual.sweepEvidence(id);
+    }
+    recalculate(fileId, output) {
+        return recalculateWorkbook(this.runDir, this.requireFile(fileId), output);
+    }
+    map({ budget, continuation } = {}) {
+        return paginate([{ fileId: 'map', recordIndex: 0, record: { kind: 'text', text: this.promptPrefix },
+                start: 0, end: this.promptPrefix.length }], this.key(['map']), continuation, budget);
+    }
+    geometry({ fileId, entity, query, continuation, budget }) {
+        if (!this.fileMap.files.some(file => file.id === fileId))
+            return failure('UNKNOWN_FILE');
+        if (!geometryQueries.includes(query))
+            return failure('UNSUPPORTED_QUERY');
+        const records = this.records(fileId);
+        const recordIndex = records.findIndex(({ locator }) => locator && 'selector' in locator && locator.selector === entity);
+        if (recordIndex < 0)
+            return failure('UNKNOWN_ENTITY');
+        const { locator, geometry } = records[recordIndex];
+        const result = geometry && geometryResult(geometry, query);
+        if (!result)
+            return failure('UNSUPPORTED_QUERY');
+        const text = JSON.stringify(result);
+        return paginate([{ fileId, recordIndex, record: { kind: 'text', locator, text }, start: 0, end: text.length }], this.key(['geometry', fileId, entity, query]), continuation, budget);
+    }
+    search({ query, continuation, budget }) {
+        if (typeof query !== 'string' || !query.length)
+            return failure('INVALID_QUERY');
+        const needle = foldForSearch(query);
+        const slices = [];
+        for (const { id: fileId } of this.fileMap.files) {
+            for (const [recordIndex, record] of this.records(fileId).entries()) {
+                if (record.kind !== 'text' && record.kind !== 'cell')
+                    continue;
+                if (record.field === 'source')
+                    continue;
+                const text = foldForSearch(record.text);
+                let start = text.indexOf(needle);
+                while (start !== -1) {
+                    const end = start + needle.length;
+                    slices.push({ fileId, recordIndex, record, start, end });
+                    start = text.indexOf(needle, end);
+                }
+            }
+        }
+        return paginate(slices, this.key(['search', query]), continuation, budget);
+    }
+    read({ fileId, lines, pages, range: cells, record: recordNumber, records: recordRange, section, entity, view, count, context, continuation, budget }, evidence = this.evidence) {
+        const tracked = (slices, selection) => evidence.recordRead(fileId, paginate(slices, this.key(selection), continuation, budget));
+        const file = this.fileMap.files.find(entry => entry.id === fileId);
+        if (!file)
+            return failure('UNKNOWN_FILE');
+        if ([cells, lines, pages, recordNumber, recordRange, section, entity, view].filter(value => value !== undefined).length > 1
+            || (lines !== undefined && !readRange(lines, file.lineCount))
+            || (pages !== undefined && !readRange(pages, file.pageCount))
+            || (view === undefined && (count !== undefined || context !== undefined)))
+            return failure('INVALID_RANGE');
+        const sectionLines = section === undefined ? undefined : file.sections?.find(item => item.lines[0] === section)?.lines;
+        if (section !== undefined && !sectionLines)
+            return failure('INVALID_RANGE');
+        const records = this.records(fileId);
+        if (entity !== undefined) {
+            const slices = [];
+            for (const [recordIndex, record] of records.entries()) {
+                const { locator } = record;
+                if (locator && 'selector' in locator && locator.selector === entity) {
+                    slices.push({ fileId, recordIndex, record, start: 0, end: record.text.length });
+                }
+            }
+            return slices.length ? tracked(slices, ['entity', fileId, entity]) : failure('UNKNOWN_ENTITY');
+        }
+        if (view !== undefined) {
+            const name = file.attachment?.name ?? file.relativePath;
+            if (path.extname(name).toLowerCase() !== '.log' || file.lineCount === undefined)
+                return failure('INVALID_RANGE');
+            const selected = selectLog(records, { view, count, context });
+            if (!selected)
+                return failure('INVALID_RANGE');
+            const slices = selected.map(recordIndex => ({
+                fileId, recordIndex, record: records[recordIndex], start: 0, end: records[recordIndex].text.length,
+            }));
+            return tracked(slices, ['read-log', fileId, view, count, context]);
+        }
+        if (recordNumber !== undefined && (!Number.isSafeInteger(recordNumber) || recordNumber < 0 || recordNumber >= records.length)) {
+            return failure('INVALID_RANGE');
+        }
+        if (recordRange !== undefined && (!Array.isArray(recordRange) || recordRange.length !== 2
+            || !recordRange.every(Number.isSafeInteger) || recordRange[0] < 0 || recordRange[0] > recordRange[1]
+            || recordRange[1] >= records.length))
+            return failure('INVALID_RANGE');
+        if (cells !== undefined) {
+            const selection = selectCells(records, cells, file.spreadsheet);
+            if ('error' in selection)
+                return failure(selection.error);
+            const slices = selection.entries.map(([recordIndex, record]) => ({ fileId, recordIndex, record, start: 0, end: record.text.length }));
+            return tracked(slices, ['read', fileId, cells]);
+        }
+        const lineRange = lines ?? sectionLines;
+        const range = lineRange ?? pages;
+        const slices = [];
+        for (const [recordIndex, record] of records.entries()) {
+            if (recordNumber !== undefined && recordIndex !== recordNumber)
+                continue;
+            if (recordRange && (recordIndex < recordRange[0] || recordIndex > recordRange[1]))
+                continue;
+            if (recordNumber === undefined && !recordRange && !lineRange && file.spreadsheet?.format === 'csv'
+                && record.locator && 'line' in record.locator)
+                continue;
+            if (range) {
+                const locator = record.locator;
+                const position = locator && (lineRange && 'line' in locator ? locator.line : pages && 'page' in locator ? locator.page : undefined);
+                if (position === undefined || position < range[0] || position > range[1])
+                    continue;
+            }
+            slices.push({ fileId, recordIndex, record, start: 0, end: record.text.length });
+        }
+        const selection = recordNumber !== undefined ? ['record', recordNumber] : recordRange ? ['records', recordRange]
+            : section !== undefined ? ['section', section] : [];
+        return tracked(slices, ['read', fileId, lines, pages, ...selection]);
+    }
+    key(selection) {
+        return sha256(JSON.stringify([this.snapshot, ...selection])).slice(0, 24);
+    }
+}

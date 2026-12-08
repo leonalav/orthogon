@@ -5,7 +5,7 @@ import type { LspManager } from '../lsp.js';
 import type { BackgroundProcessManager } from '../processManager.js';
 import type { SandboxMode } from '../sandbox.js';
 import type { SshWorkspaceClient } from '../sshTransport.js';
-import type { FileStateCache } from './fileState.js';
+import type { FileReadEvidence, FileStateCache, ReadEvidenceLookup } from './fileState.js';
 import type { ToolRegistry } from './registry.js';
 
 export interface AskUserRequest {
@@ -37,6 +37,8 @@ export interface ToolExecutionContext {
   mode: AgentMode;
   signal: AbortSignal;
   fileState: FileStateCache;
+  /** Evidence from the model request that produced this tool batch, after pruning. */
+  hasReadEvidence?: ReadEvidenceLookup;
   registry?: ToolRegistry;
   processManager?: BackgroundProcessManager;
   lspManager?: LspManager;
@@ -61,6 +63,8 @@ export interface ToolExecutionResult {
   };
   attachments?: MediaAttachment[];
   skipOutputTruncation?: boolean;
+  /** Carry onto a successful transcript result only if the output is delivered intact. */
+  readEvidence?: FileReadEvidence;
 }
 
 export interface ToolDefinition {

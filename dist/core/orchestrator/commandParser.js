@@ -15,8 +15,26 @@ export function parseModeCommandArgs(mode, rawArg) {
         return { kind: 'status', mode };
     }
     if (first === 'resume') {
-        const runId = tokens.slice(1).join(' ').trim() || undefined;
-        return { kind: 'resume', mode, runId };
+        let runId;
+        const budgetOverride = {};
+        const invalid = () => ({ kind: 'invalid', mode,
+            message: `Usage: /${mode} resume [run_id] [--max-calls N] [--max-tokens N] (positive integer ceilings).` });
+        for (let i = 1; i < tokens.length; i++) {
+            const token = tokens[i];
+            const key = token === '--max-calls' ? 'maxTotalSteps' : token === '--max-tokens' ? 'maxTokenBudget' : null;
+            if (!key) {
+                if (runId || token.startsWith('-'))
+                    return invalid();
+                runId = token;
+                continue;
+            }
+            const raw = tokens[++i];
+            const value = Number(raw);
+            if (budgetOverride[key] !== undefined || !/^\d+$/.test(raw ?? '') || !Number.isSafeInteger(value) || value < 1)
+                return invalid();
+            budgetOverride[key] = value;
+        }
+        return { kind: 'resume', mode, runId, ...(Object.keys(budgetOverride).length ? { budgetOverride } : {}) };
     }
     if (first === 'inspect') {
         const role = tokens.slice(1).join(' ').trim() || undefined;

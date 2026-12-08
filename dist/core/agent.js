@@ -2,8 +2,10 @@ import { compactConversation, estimateLlmMessageListTokens, MAX_COMPACT_FAILURES
 import { runHooks } from './hooks.js';
 import { discoverNestedInstructionsForFile, discoverProjectInstructions, } from './instructions.js';
 import { isContextOverflowError, isTransientNetworkError, ProviderStreamError, streamChatCompletion, } from './llm.js';
+import { indexPdfAttachments, isPdfAttachment, openPdfAttachmentScope } from './pdfAttachments.js';
 import { loadMemoryIndex } from './memory.js';
 import { createLlmClassifierRunner, evaluatePermission, recordUserApproval, } from './permissions.js';
+import { buildConversationReadEvidence } from './tools/fileState.js';
 import { parseMultiFilePatch } from './tools/builtin/patch.js';
 import { repairAndValidateToolCall } from './tools/inputRepair.js';
 import { finalizeToolOutput } from './tools/output.js';
@@ -250,7 +252,12 @@ function estimateToolMessagesTokens(messages) {
 }
 /** Execute a full multi-step agent turn with tool calling, permissions, live activity, and abort safety. */
 export async function runAgentTurn(params) {
-    const { provider, modelId, effort, mode, workspace, sessionId, priorEntries, userPrompt, attachments, skillLoaded, enabledSkills, readFiles, registry, fileState, permissionConfig, permissionSessionState, classifierModel, contextWindow, compactionSummary, compactedThroughEntryId, onCompacted, signal, onTextDelta, onActivityUpdate, onStepUsage, onToolMutated, onBeforeFileMutate, onRequestApproval, processManager, lspManager, sandboxMode, sshClient, onAskUser, drainSteeringMessages, } = params;
+    const { provider, modelId, effort, mode, workspace, sessionId, priorEntries, userPrompt, attachments: submittedAttachments, skillLoaded, enabledSkills, readFiles, registry: baseRegistry, fileState, permissionConfig, permissionSessionState, classifierModel, contextWindow, compactionSummary, compactedThroughEntryId, onCompacted, signal, onTextDelta, onActivityUpdate, onStepUsage, onToolMutated, onBeforeFileMutate, onRequestApproval, processManager, lspManager, sandboxMode, sshClient, onAskUser, drainSteeringMessages, } = params;
+    const pdfIds = await indexPdfAttachments(submittedAttachments);
+    const priorPdfIds = priorEntries.flatMap(entry => (entry.attachments ?? []).filter(isPdfAttachment).map(item => item.id));
+    const pdfScope = openPdfAttachmentScope([...pdfIds, ...priorPdfIds.slice(-16)]);
+    const registry = baseRegistry.withAdditionalTools(pdfScope.tools);
+    const attachments = submittedAttachments?.filter(item => !isPdfAttachment(item));
     const llmRunner = params.llmRunner ?? streamChatCompletion;
     const classifierRunner = params.classifierRunner ??
         createLlmClassifierRunner(classifierModel ?? { provider, modelId });
@@ -260,16 +267,16 @@ export async function runAgentTurn(params) {
     const loadedInstructionPaths = new Set(discoveredInstructions.map((i) => process.platform === 'win32' ? i.path.toLowerCase() : i.path));
     const memoryState = workspace.ssh ? { indexContent: '', files: [] } : loadMemoryIndex(workspace.cwd);
     const deferredTools = registry.listDeferredSummary();
-    const systemPrompt = buildAgentSystemPrompt({
-        workspace,
-        mode,
-        readFiles,
-        skillContent: skillLoaded?.content,
-        enabledSkills,
-        instructions: discoveredInstructions,
-        memoryIndex: memoryState.indexContent,
-        deferredTools,
-    });
+    const systemPrompt = [buildAgentSystemPrompt({
+            workspace,
+            mode,
+            readFiles,
+            skillContent: skillLoaded?.content,
+            enabledSkills,
+            instructions: discoveredInstructions,
+            memoryIndex: memoryState.indexContent,
+            deferredTools,
+        }), pdfScope.instructions].filter(Boolean).join('\n\n');
     const effectiveContextWindow = contextWindow ?? 128_000;
     const historyMsgs = reconstructHistoryMessages(priorEntries, {
         compactionSummary,
@@ -491,6 +498,7 @@ export async function runAgentTurn(params) {
                 try {
                     stepStreamText = '';
                     lastStepStreamText = '';
+                    toolCtx.hasReadEvidence = buildConversationReadEvidence(workingMessages);
                     result = await llmRunner({
                         provider,
                         modelId,
@@ -686,7 +694,7 @@ export async function runAgentTurn(params) {
             const batches = partitionToolCalls(prepared);
             const resultsByCallId = new Map();
             let rejectedBatch = false;
-            const recordToolOutcome = (call, content, isError, toolAttachments) => {
+            const recordToolOutcome = (call, content, isError, toolAttachments, readEvidence) => {
                 const msg = {
                     role: 'tool',
                     toolCallId: call.id,
@@ -694,6 +702,7 @@ export async function runAgentTurn(params) {
                     content,
                     ...(isError ? { isError: true } : {}),
                     ...(toolAttachments && toolAttachments.length > 0 ? { attachments: toolAttachments } : {}),
+                    ...(!isError && readEvidence ? { readEvidence } : {}),
                 };
                 resultsByCallId.set(call.id, msg);
                 recentClassifierContext.push({
@@ -930,7 +939,7 @@ export async function runAgentTurn(params) {
                             tool.name === 'notebook_edit')) {
                         onToolMutated?.(tool.name);
                     }
-                    recordToolOutcome(call, finalOut.content, Boolean(execRes.isError), execRes.attachments);
+                    recordToolOutcome(call, finalOut.content, Boolean(execRes.isError), execRes.attachments, tool.name === 'read' && finalOut.content === execRes.output ? execRes.readEvidence : undefined);
                 }
                 catch (err) {
                     const durMs = Date.now() - execStart;

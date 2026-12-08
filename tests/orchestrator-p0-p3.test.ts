@@ -222,7 +222,8 @@ test('stdlib dependency and structural complexity matrix', () => {
     assert.equal(needsDependencyResearch(g), false, g);
   }
   assert.equal(needsDependencyResearch('Use FastAPI'), true);
-  assert.equal(needsDependencyResearch('Implement task', ['sqlalchemy']), true);
+  assert.equal(needsDependencyResearch('Implement task', ['sqlalchemy']), false);
+  assert.equal(needsDependencyResearch('Verify the SQLAlchemy version', ['sqlalchemy']), true);
   assert.equal(planningComplexity('Add persistence', []).minimumTier, 'medium');
   assert.match(planningComplexity('Add a feature', [{ path: 'app.py', lines: 615 }]).refactoringHint!, /app.py/);
 });

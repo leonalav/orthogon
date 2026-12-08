@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { filterSlashCommands, } from '../../core/commands.js';
 import { filterWorkspaceFiles } from '../../core/files.js';
-import { formatAttachmentChip, MAX_ATTACHMENTS_PER_MESSAGE, readImageFromClipboard, readImageFromPath, tryExtractImagePathFromText, } from '../../core/media.js';
+import { formatAttachmentChip, MAX_ATTACHMENTS_PER_MESSAGE, readAttachmentFromPath, readAttachmentFromClipboard, } from '../../core/media.js';
 import { useTerminalPaste } from '../terminalInput.js';
 import { THEME } from '../theme.js';
 import { CommandPalette } from './CommandPalette.js';
@@ -378,36 +378,36 @@ export const Composer = ({ mode, width, termRows = 24, isActive = true, isStream
             onClearSession();
             return;
         }
-        // Alt+V (Meta+V) attaches clipboard screenshot or image file path
+        // Alt+V attaches a typed file path or compatible clipboard content.
         if ((key.meta && input.toLowerCase() === 'v') || input === '\u0016') {
             if (isReadingClip)
                 return;
             if (attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
                 setAttachNotice({
-                    text: `Maximum ${MAX_ATTACHMENTS_PER_MESSAGE} images per message.`,
+                    text: 'Maximum ' + MAX_ATTACHMENTS_PER_MESSAGE + ' attachments per message.',
                     isError: true,
                 });
                 return;
             }
-            const typedImg = tryExtractImagePathFromText(edit.value, workspaceCwd);
-            if (typedImg) {
-                try {
-                    const att = readImageFromPath(typedImg, workspaceCwd);
+            try {
+                const att = readAttachmentFromPath(edit.value, workspaceCwd);
+                if (att) {
                     setAttachments((prev) => [...prev, att]);
                     setEdit(EMPTY_TEXT_STATE);
-                    setAttachNotice({ text: `Attached ${att.label}` });
+                    setAttachNotice({ text: 'Attached ' + att.label });
+                    return;
                 }
-                catch (err) {
-                    setAttachNotice({
-                        text: err instanceof Error ? err.message : 'Failed to attach image.',
-                        isError: true,
-                    });
-                }
+            }
+            catch (err) {
+                setAttachNotice({
+                    text: err instanceof Error ? err.message : 'Failed to attach file.',
+                    isError: true,
+                });
                 return;
             }
             setIsReadingClip(true);
-            setAttachNotice({ text: 'Reading clipboard image…' });
-            void readImageFromClipboard(workspaceCwd).then((res) => {
+            setAttachNotice({ text: 'Reading clipboard…' });
+            void readAttachmentFromClipboard(workspaceCwd).then((res) => {
                 setIsReadingClip(false);
                 if (res.ok) {
                     setAttachments((prev) => prev.length >= MAX_ATTACHMENTS_PER_MESSAGE ? prev : [...prev, res.attachment]);
@@ -547,7 +547,8 @@ export const Composer = ({ mode, width, termRows = 24, isActive = true, isStream
                 return;
             }
             if (trimmed.length > 0 || attachments.length > 0) {
-                const outgoingText = trimmed || 'Describe the attached image(s).';
+                const outgoingText = trimmed || (attachments.some(item => item.kind === 'document')
+                    ? 'Review the attached files.' : 'Describe the attached image(s).');
                 if (trimmed.length > 0)
                     setHistory((prev) => [...prev, trimmed]);
                 setHistoryIdx(-1);

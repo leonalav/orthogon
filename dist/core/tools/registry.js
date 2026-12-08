@@ -7,6 +7,18 @@ export class ToolRegistry {
         this.tools.set(tool.name, tool);
         return this;
     }
+    withAdditionalTools(additional) {
+        if (!additional.length)
+            return this;
+        const result = new ToolRegistry();
+        for (const tool of this.tools.values())
+            result.register(tool);
+        for (const name of this.activatedDeferred)
+            result.activatedDeferred.add(name);
+        for (const tool of additional)
+            result.register(tool);
+        return result;
+    }
     unregister(name) {
         this.dynamicNames.delete(name);
         this.activatedDeferred.delete(name);

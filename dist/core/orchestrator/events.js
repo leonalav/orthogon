@@ -149,6 +149,8 @@ export function applyOrchestratorEvent(state, event) {
             },
         };
     }
+    if (event.type === 'deterministic_gate')
+        return state;
     // run_finished
     const rootRole = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';
     const rootStatus = event.fsmState === 'COMPLETED'

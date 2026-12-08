@@ -1,0 +1,9 @@
+name: orthogonalis-engineer
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  cd {src} && npm ci --no-audit --no-fund && npm run build
+  && uv venv /opt/harness/engineer-venv
+  && uv pip install --python /opt/harness/engineer-venv/bin/python -r scripts/engineer/requirements.txt
+serve: >-
+  env ENGINEER_PDF_PYTHON=/opt/harness/engineer-venv/bin/python
+  node {src}/dist/index.js /engineer serve {src}/submission.yaml

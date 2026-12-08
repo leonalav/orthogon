@@ -22,7 +22,7 @@ function makeCtx(cwd: string): ToolExecutionContext {
   };
 }
 
-test('readTool reads numbered lines, lists dirs, rejects binary, and deduplicates unchanged reads', async () => {
+test('readTool reads numbered lines, lists dirs, rejects binary, and rereads without delivered evidence', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orthogon-read-'));
   try {
     fs.writeFileSync(path.join(tmp, 'hello.ts'), 'line1\nline2\nline3\n', 'utf8');
@@ -37,8 +37,8 @@ test('readTool reads numbered lines, lists dirs, rejects binary, and deduplicate
     assert.ok(fileRes.output.includes('2: line2'));
     assert.ok(fileRes.output.includes('3: line3'));
 
-    const dedupRes = await readTool.execute({ path: 'hello.ts', offset: 2, limit: 2 }, ctx);
-    assert.ok(dedupRes.output.includes('File unchanged since last read'));
+    const repeated = await readTool.execute({ path: 'hello.ts', offset: 2, limit: 2 }, ctx);
+    assert.equal(repeated.output, fileRes.output);
 
     const binRes = await readTool.execute({ path: 'bin.dat' }, ctx);
     assert.equal(binRes.isError, true);

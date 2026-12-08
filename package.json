@@ -16,13 +16,17 @@
   "dependencies": {
     "ink": "^5.1.0",
     "pngjs": "^7.0.0",
-    "react": "^18.3.1"
+    "react": "^18.3.1",
+    "tiktoken": "1.0.22",
+    "typescript": "5.9.3",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/pngjs": "^6.0.5",
     "@types/react": "^18.3.12",
-    "tsx": "^4.19.0",
-    "typescript": "^5.7.0"
+    "@types/ws": "8.18.1",
+    "js-tiktoken": "1.0.21",
+    "tsx": "^4.19.0"
   }
 }

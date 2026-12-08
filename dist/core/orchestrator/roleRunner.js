@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { partitionToolCalls } from '../agent.js';
-import { ProviderStreamError, streamChatCompletion, } from '../llm.js';
+import { ProviderBudgetExceededError, ProviderStreamError, runInjectedProviderAttempt, streamChatCompletion, } from '../llm.js';
 import { resolveModelPricing } from '../pricing.js';
+import { buildConversationReadEvidence } from '../tools/fileState.js';
 import { repairAndValidateToolCall } from '../tools/inputRepair.js';
 import { finalizeToolOutput } from '../tools/output.js';
 import { ToolRegistry } from '../tools/registry.js';
@@ -25,6 +26,8 @@ export class RoleExecutionError extends Error {
     }
 }
 export function isRetryableRoleError(err) {
+    if (err instanceof ProviderBudgetExceededError)
+        return false;
     if (err instanceof ProviderStreamError && err.retryable)
         return true;
     const msg = err instanceof Error ? err.message : String(err);
@@ -56,7 +59,7 @@ function killProcessTree(pid) {
         }
     }
 }
-export async function runDeterministicChecks(commands, workspaceCwd, signal, timeoutMs = 300_000) {
+export async function runDeterministicChecks(commands, workspaceCwd, signal, timeoutMs = 300_000, exact) {
     const results = [];
     for (const rawCmd of commands) {
         const command = rawCmd.trim();
@@ -80,8 +83,9 @@ export async function runDeterministicChecks(commands, workspaceCwd, signal, tim
             const shellArgs = process.platform === 'win32'
                 ? ['-NoProfile', '-NonInteractive', '-Command', command]
                 : ['-c', command];
-            const child = spawn(shellExe, shellArgs, {
+            const child = spawn(exact?.executable ?? shellExe, exact ? [...exact.args] : shellArgs, {
                 cwd: workspaceCwd,
+                env: exact?.env,
                 detached: process.platform !== 'win32',
                 windowsHide: true,
                 stdio: ['ignore', 'pipe', 'pipe'],
@@ -170,9 +174,9 @@ export function createVerifierRegistry() {
         .register(grepTool)
         .register(lspTool);
 }
-/** Plan Reviewer: zero file-edit/shell tools (pure fresh-context reasoning). */
+/** Plan Reviewer: targeted inspection only. No shell, writes or extra discovery agents. */
 export function createPlanReviewerRegistry() {
-    return new ToolRegistry();
+    return new ToolRegistry().register(readTool);
 }
 /** Orchestrator / Planner: read-only spot-check + delegation + submit_plan (NO write tools). */
 export function createOrchestratorRegistry(handlers) {
@@ -302,9 +306,17 @@ export function createOrchestratorRegistry(handlers) {
 }
 /** Coder / Executor: full read/write/shell tools + pass_over + escalate_blocker. */
 export function createCoderRegistry(handlers) {
+    const authoritative = new Set(handlers.authoritativeChecks?.map((command) => command.trim()));
+    const coderShell = authoritative.size === 0 ? shellTool : {
+        ...shellTool,
+        description: shellTool.description + ' Use for focused diagnostics only. Configured authoritative checks run after pass_over.',
+        validateInput: (input, ctx) => authoritative.has(String(input.command ?? '').trim())
+            ? 'The harness owns this exact check and runs it after pass_over. Use a different focused diagnostic or hand off the change.'
+            : shellTool.validateInput?.(input, ctx) ?? null,
+    };
     const passOverTool = {
         name: 'pass_over',
-        description: 'Hand off completed phase to the independent Verifier after all deterministic checks pass.',
+        description: 'Hand off completed edits to the harness, which runs the authoritative deterministic checks before independent verification.',
         activityKind: 'thinking',
         isReadOnly: () => false,
         inputSchema: {
@@ -381,7 +393,7 @@ export function createCoderRegistry(handlers) {
         .register(globTool)
         .register(grepTool)
         .register(lspTool)
-        .register(shellTool)
+        .register(coderShell)
         .register(taskOutputTool)
         .register(taskStopTool)
         .register(passOverTool)
@@ -543,8 +555,13 @@ export function formatCoderToolOutputPreview(toolName, input, rawOutput) {
     return trimmed;
 }
 export async function runRoleSession(params) {
-    const { binding, config, effort, systemPrompt, userPrompt, warmMessages, registry, workspaceCwd, fileState, signal, maxSteps = 20, idleTimeoutMs = 90_000, suppressRawTextStream = false, shouldStopAfterToolBatch, onStepCheckpoint, onMessagesUpdated, onToolOutput, onBeforeFileMutate, onLog, onUsage, } = params;
+    const { binding, config, effort, systemPrompt, userPrompt, warmMessages, registry: baseRegistry, workspaceCwd, fileState, signal, maxSteps = 20, idleTimeoutMs = 90_000, suppressRawTextStream = false, shouldStopAfterToolBatch, onStepCheckpoint, onMessagesUpdated, onToolOutput, onBeforeFileMutate, onLog, onUsage, } = params;
+    const registry = baseRegistry.withAdditionalTools(params.pdfScope?.tools ?? []);
     const llmRunner = params.llmRunner ?? streamChatCompletion;
+    // The built-in runner owns each fetch admission, including its internal resends.
+    const runAttempt = llmRunner === streamChatCompletion
+        ? llmRunner
+        : (request) => runInjectedProviderAttempt(llmRunner, request);
     const turnCap = Math.min(maxSteps, ROLE_TURN_CAPS[params.role] ?? maxSteps);
     const contextWindow = config.modelOverrides?.[binding.modelRef.key]?.contextWindow ??
         config.modelOverrides?.[binding.modelRef.modelId]?.contextWindow ??
@@ -557,11 +574,19 @@ export async function runRoleSession(params) {
     });
     // Warm sessions append userPrompt to existing history (preserving system prefix & KV cache);
     // fresh sessions ALWAYS start with an isolated [system, user] array.
-    const messages = warmMessages ?? [{ role: 'system', content: systemPrompt }];
+    const pdfInstructions = params.pdfScope?.instructions;
+    const prefix = pdfInstructions ? systemPrompt + '\n\n' + pdfInstructions : systemPrompt;
+    const messages = warmMessages ?? [{ role: 'system', content: prefix }];
     if (messages.length === 0) {
-        messages.push({ role: 'system', content: systemPrompt });
+        messages.push({ role: 'system', content: prefix });
     }
-    messages.push({ role: 'user', content: userPrompt });
+    else if (warmMessages && pdfInstructions && !messages.some(message => message.role === 'system' && message.content.includes(pdfInstructions))) {
+        messages.push({ role: 'system', content: pdfInstructions });
+    }
+    if (userPrompt.trim() || params.promptImages?.length) {
+        messages.push({ role: 'user', content: userPrompt,
+            ...(params.promptImages?.length ? { attachments: params.promptImages } : {}) });
+    }
     const usageAcc = {
         calls: 0,
         inputTokens: 0,
@@ -593,6 +618,7 @@ export async function runRoleSession(params) {
         messages.splice(0, messages.length, ...compacted);
         if (turnCap >= 2 && step === turnCap - 2)
             messages.push({ role: 'system', content: `Harness notice: ${turnCap - step} turns remain. Finalize your handoff now, or emit a structured escalation identifying the missing input. Finish any edits and verification before the turn cap.` });
+        toolCtx.hasReadEvidence = buildConversationReadEvidence(messages);
         const toolDefs = registry.listAll().map((t) => ({
             name: t.name,
             description: t.description,
@@ -637,13 +663,15 @@ export async function runRoleSession(params) {
             signal.addEventListener('abort', onParentAbort, { once: true });
             resetIdleTimer();
             try {
-                res = await llmRunner({
+                res = await runAttempt({
                     provider: binding.provider,
                     modelId: binding.modelRef.modelId,
                     messages,
                     effort,
                     tools: toolDefs,
                     signal: attemptController.signal,
+                    ...(params.attemptBudget ? { attemptBudget: params.attemptBudget } : {}),
+                    ...(params.pleInference ? { pleInference: true } : {}),
                     ...(!params.llmRunner
                         ? { maxRetries: 4, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000 }
                         : {}),
@@ -678,6 +706,8 @@ export async function runRoleSession(params) {
                 break;
             }
             catch (err) {
+                if (err instanceof ProviderBudgetExceededError)
+                    throw err;
                 if (signal.aborted) {
                     aborted = true;
                     break;
@@ -850,9 +880,13 @@ export async function runRoleSession(params) {
                     toolName: tool.name,
                     content: finalized.content,
                     ...(raw.isError ? { isError: true } : {}),
+                    ...(tool === readTool && !raw.isError && raw.readEvidence && finalized.content === raw.output
+                        ? { readEvidence: raw.readEvidence } : {}),
                 });
             }
             catch (err) {
+                if (err instanceof ProviderBudgetExceededError)
+                    throw err;
                 const errMsg = err instanceof Error ? err.message : String(err);
                 const formalName = formatFormalToolName(tool.name);
                 onLog?.(`✕ ${formalName} failed: ${normalizeInline(errMsg)}`);
@@ -868,7 +902,12 @@ export async function runRoleSession(params) {
         };
         for (const batch of batches) {
             if (batch.concurrent) {
-                await Promise.all(batch.items.map(execItem));
+                // Parallel delegated roles may still be settling admitted attempts when a sibling is denied.
+                const outcomes = await Promise.allSettled(batch.items.map(execItem));
+                const failure = outcomes.find((outcome) => outcome.status === 'rejected' && outcome.reason instanceof ProviderBudgetExceededError)
+                    ?? outcomes.find((outcome) => outcome.status === 'rejected');
+                if (failure?.status === 'rejected')
+                    throw failure.reason;
             }
             else {
                 for (const item of batch.items) {
@@ -915,16 +954,20 @@ export async function runStructuredJsonRole(params) {
         effort: params.effort,
         systemPrompt: params.systemPrompt,
         userPrompt: params.userPrompt,
+        pdfScope: params.pdfScope,
+        promptImages: params.promptImages,
         registry: params.registry,
         workspaceCwd: params.workspaceCwd,
         fileState: params.fileState,
         signal: params.signal,
         llmRunner: params.llmRunner,
+        attemptBudget: params.attemptBudget,
         // Reserve the last role-budget turn for a structured handoff repair.
         maxSteps: Math.min(params.maxSteps ?? 12, Math.max(1, (ROLE_TURN_CAPS[params.role] ?? 13) - 1)),
         idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
         suppressRawTextStream: true,
         onLog: params.onLog,
+        onMessagesUpdated: params.onMessagesUpdated,
         onUsage: params.onUsage,
     });
     if (session.aborted) {
@@ -959,10 +1002,12 @@ export async function runStructuredJsonRole(params) {
         fileState: params.fileState,
         signal: params.signal,
         llmRunner: params.llmRunner,
+        attemptBudget: params.attemptBudget,
         maxSteps: 1,
         idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
         suppressRawTextStream: true,
         onLog: params.onLog,
+        onMessagesUpdated: params.onMessagesUpdated,
         onUsage: params.onUsage,
     });
     const combinedUsage = {

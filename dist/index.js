@@ -16,6 +16,10 @@ function printHelp() {
 
 Usage:
   ortho [options]   (alias: orthogonalis)
+  ortho /engineer run <task-file> [--input <directory>] [--output <directory>] [--model <alias>]
+  ortho /engineer resume <run-id>
+  ortho /engineer serve <submission.yaml> [settings.json]
+  ortho /engineer setup|map|search|read|render|inspect|sweep|recalculate   Engineering sources
 
 Options:
   -c, --continue       Resume the most recent chat session for this workspace
@@ -29,6 +33,33 @@ Options:
   -h, --help           Show this help text`);
 }
 async function main() {
+    if (process.argv[2] === '/engineer') {
+        const abort = new AbortController();
+        const cancel = () => abort.abort();
+        process.once('SIGINT', cancel);
+        process.once('SIGTERM', cancel);
+        try {
+            if (process.argv[3] === 'serve') {
+                const { serveConfiguredPle } = await import('./core/engineer/ple.js');
+                await serveConfiguredPle(process.argv[4], abort.signal, process.argv[5]);
+                return;
+            }
+            const { runEngineerCommand } = await import('./core/engineer/command.js');
+            const output = await runEngineerCommand(process.argv.slice(3), process.cwd(), undefined, abort.signal);
+            process.stdout.write(output + '\n');
+            if (output.startsWith('{"error":'))
+                process.exitCode = 1;
+        }
+        catch (error) {
+            console.error(error instanceof Error ? error.message : String(error));
+            process.exitCode = 1;
+        }
+        finally {
+            process.removeListener('SIGINT', cancel);
+            process.removeListener('SIGTERM', cancel);
+        }
+        return;
+    }
     let opts;
     try {
         opts = parseCliArgs(process.argv.slice(2));

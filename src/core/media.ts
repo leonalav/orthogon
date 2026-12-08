@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -153,6 +154,7 @@ export function readPdfFromPath(
   maxBytes = 10 * 1024 * 1024,
 ): MediaAttachment {
   const st = fs.statSync(absPath);
+  if (!st.isFile()) throw new Error('PDF attachment must be a regular file.');
   if (st.size === 0) throw new Error('PDF file is empty.');
   if (st.size > maxBytes) {
     throw new Error(
@@ -160,8 +162,11 @@ export function readPdfFromPath(
     );
   }
   const buf = fs.readFileSync(absPath);
+  if (!buf.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {
+    throw new Error('File does not contain a PDF header.');
+  }
   return {
-    id: `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: 'pdf-' + randomUUID(),
     kind: 'document',
     mediaType: 'application/pdf',
     label: path.basename(absPath),
@@ -217,6 +222,17 @@ export function tryExtractImagePathFromText(raw: string, cwd = process.cwd()): s
   return null;
 }
 
+export function readAttachmentFromPath(raw: string, cwd = process.cwd()): MediaAttachment | null {
+  const candidate = raw.trim().replace(/^["']|["']$/g, '');
+  if (!candidate || /[\r\n]/.test(candidate)) return null;
+  if (path.extname(candidate).toLowerCase() === '.pdf') {
+    const file = path.resolve(cwd, expandTilde(candidate));
+    return fs.existsSync(file) ? readPdfFromPath(file) : null;
+  }
+  const image = tryExtractImagePathFromText(raw, cwd);
+  return image ? readImageFromPath(image, cwd) : null;
+}
+
 export function toAttachmentSummary(a: MediaAttachment): MediaAttachmentSummary {
   const { base64: _omitted, ...summary } = a;
   return summary;
@@ -225,6 +241,7 @@ export function toAttachmentSummary(a: MediaAttachment): MediaAttachmentSummary 
 export function formatAttachmentChip(a: MediaAttachmentSummary, index: number): string {
   const dims = a.width && a.height ? ` · ${a.width}x${a.height}` : '';
   const kb = Math.max(1, Math.round(a.sizeBytes / 1024));
+  if (a.kind === 'document') return 'PDF #' + (index + 1) + ' · ' + a.label + ' · ' + kb + ' KB';
   return `[Image #${index + 1}${dims} · ${kb} KB]`;
 }
 
@@ -273,7 +290,7 @@ function runCommandCapture(
  * Capture an image from the OS clipboard (Windows PowerShell WinForms/Get-Clipboard,
  * macOS osascript, Linux wl-paste/xclip), falling back to copied image file paths.
  */
-export async function readImageFromClipboard(
+export async function readAttachmentFromClipboard(
   cwd = process.cwd(),
 ): Promise<{ ok: true; attachment: MediaAttachment } | { ok: false; reason: string }> {
   const tempShot = path.join(
@@ -322,13 +339,13 @@ export async function readImageFromClipboard(
         : out.startsWith('TEXT:')
           ? out.slice(5)
           : '';
-      const resolvedPath = pathCandidate ? tryExtractImagePathFromText(pathCandidate, cwd) : null;
-      if (resolvedPath) {
-        return { ok: true, attachment: readImageFromPath(resolvedPath, cwd) };
+      const attachment = readAttachmentFromPath(pathCandidate, cwd);
+      if (attachment) {
+        return { ok: true, attachment };
       }
       return {
         ok: false,
-        reason: 'No image found in clipboard (copy a screenshot or image file path, then press Alt+V).',
+        reason: 'Copy a screenshot or a PDF or image file path, then press Alt+V.',
       };
     }
 
@@ -351,12 +368,15 @@ export async function readImageFromClipboard(
         'get POSIX path of (the clipboard as «class furl»)',
       ]);
       if (furlRes.code === 0) {
-        const resolved = tryExtractImagePathFromText(furlRes.stdout.toString('utf8'), cwd);
-        if (resolved) return { ok: true, attachment: readImageFromPath(resolved, cwd) };
+        const attachment = readAttachmentFromPath(furlRes.stdout.toString('utf8'), cwd);
+        if (attachment) return { ok: true, attachment };
       }
+      const text = await runCommandCapture('pbpaste', []);
+      const attachment = readAttachmentFromPath(text.stdout.toString('utf8'), cwd);
+      if (attachment) return { ok: true, attachment };
       return {
         ok: false,
-        reason: 'No image found in clipboard.',
+        reason: 'No image or PDF path found in clipboard.',
       };
     }
 
@@ -373,16 +393,19 @@ export async function readImageFromClipboard(
         };
       }
     }
-    const textRes = await runCommandCapture('xclip', ['-selection', 'clipboard', '-t', 'text/plain', '-o']);
-    const resolved = tryExtractImagePathFromText(textRes.stdout.toString('utf8'), cwd);
-    if (resolved) {
-      return { ok: true, attachment: readImageFromPath(resolved, cwd) };
+    for (const [cmd, args] of [
+      ['wl-paste', ['--type', 'text/plain']],
+      ['xclip', ['-selection', 'clipboard', '-t', 'text/plain', '-o']],
+    ] as const) {
+      const text = await runCommandCapture(cmd, [...args]);
+      const attachment = readAttachmentFromPath(text.stdout.toString('utf8'), cwd);
+      if (attachment) return { ok: true, attachment };
     }
-    return { ok: false, reason: 'No image found in clipboard.' };
+    return { ok: false, reason: 'No image or PDF path found in clipboard.' };
   } catch (err) {
     return {
       ok: false,
-      reason: err instanceof Error ? err.message : 'Failed to read clipboard image.',
+      reason: err instanceof Error ? err.message : 'Failed to read clipboard attachment.',
     };
   } finally {
     try {

@@ -339,8 +339,10 @@ test('E2E /orchestrator exercises fresh-context isolation, warm Coder KV cache, 
           };
         }
 
-        // Warm KV-cache assertion: Coder's prior user+assistant+tool turns are preserved!
-        assert.ok(params.messages.length > 4, 'Expected warm Coder session to preserve prior turns on LOCAL_FAIL retry');
+        // The assignment stays singular; the prior assistant/tool pair still provides warm context.
+        assert.ok(params.messages.some((m) => m.role === 'assistant' && m.toolCalls?.some((call) => call.name === 'pass_over')));
+        assert.ok(params.messages.some((m) => m.role === 'tool' && m.toolName === 'pass_over'));
+        assert.equal(params.messages.filter((m) => m.role === 'user' && m.content.includes('Assigned Phase (P1:')).length, 1);
         assert.ok(lastUser.includes('D1'), 'Expected numbered Verifier defect D1 in retry prompt');
         fs.writeFileSync(path.join(ws, 'src', 'core.ts'), 'export const makeItem = (id: string) => ({ id });\n', 'utf8');
         return {

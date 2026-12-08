@@ -37,7 +37,7 @@ export function hashErrorSignature(raw) {
 }
 export function evaluateCircuitBreaker(input) {
     const { breaker, attemptHistory, diffSha256, errorSignatureSha256, totalTokensUsed } = input;
-    if (breaker.current_steps >= breaker.max_total_steps) {
+    if (!input.ignoreProviderBudget && breaker.current_steps >= breaker.max_total_steps) {
         return {
             tripped: true,
             reason: 'max_total_steps_exceeded',
@@ -51,7 +51,8 @@ export function evaluateCircuitBreaker(input) {
             detail: `Exceeded max_replan_cycles (${breaker.current_replan_cycles}/${breaker.max_replan_cycles}).`,
         };
     }
-    if (typeof breaker.max_token_budget === 'number' &&
+    if (!input.ignoreProviderBudget &&
+        typeof breaker.max_token_budget === 'number' &&
         breaker.max_token_budget > 0 &&
         typeof totalTokensUsed === 'number' &&
         totalTokensUsed >= breaker.max_token_budget) {

@@ -494,7 +494,7 @@ test('Parallel discovery runs explorer and researcher concurrently, supports mid
   // Start run -> interrupts mid-phase during Coder turn
   const interruptedState = await runAgentEngine({
     mode: 'orchestrator',
-    userGoal: 'Create app.js module',
+    userGoal: 'Create app.js module and verify example-third-party APIs',
     config: cfg,
     workspaceCwd: ws,
     effort: 'medium',
@@ -1064,7 +1064,7 @@ test('AgentInterruptedError resumes exact interrupted agent: researcher after pa
     () =>
       runAgentEngine({
         mode: 'orchestrator',
-        userGoal: 'Write mod.js',
+        userGoal: 'Write mod.js and verify example-third-party APIs',
         config: cfg,
         workspaceCwd: ws,
         effort: 'medium',

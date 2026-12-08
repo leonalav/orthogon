@@ -86,6 +86,13 @@ const BUILTIN_COMMANDS: SlashCommandItem[] = [
     accentColor: CATEGORY_COLORS.MODE,
   },
   {
+    name: 'engineer',
+    category: 'MODE',
+    description: 'Run or reopen an engineering job, or inspect its evidence',
+    argsHint: '[run <task-file>|resume <run-id>|setup|guard]',
+    accentColor: CATEGORY_COLORS.MODE,
+  },
+  {
     name: 'orchestrator',
     category: 'MODE',
     description: 'Multi-agent hierarchical orchestration engine',

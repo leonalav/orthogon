@@ -4,9 +4,17 @@ import path from 'node:path';
 import type { LlmRunner } from '../agent.js';
 import type { OrthogonalisConfig } from '../config.js';
 import type { EffortLevel } from '../effort.js';
-import { type LlmMessage, ProviderStreamError } from '../llm.js';
+import { type LlmMessage, ProviderBudgetExceededError, ProviderStreamError } from '../llm.js';
+import type { MediaAttachment } from '../media.js';
+import { indexPdfAttachments, isPdfAttachment, openPdfAttachmentScope } from '../pdfAttachments.js';
+import { resolveModelPricing } from '../pricing.js';
+import { applyRunBudgetOverride, providerAttemptBudget, providerBudgetBlockers } from './runBudget.js';
+import { withRunLease } from './runLease.js';
+export { totalTokensFromTelemetry } from './runBudget.js';
 import { FileStateCache } from '../tools/fileState.js';
-import { classifyVerifierTier, needsDependencyResearch, planningComplexity, isTestOrDocPath } from './autoclassify.js';
+import { classifyVerifierTier, needsDependencyResearch, planningComplexity, isTestOrDocPath, matchSignatureOnlyRetry } from './autoclassify.js';
+import { createGateRuntime, type RunGateOptions } from './gateRuntime.js';
+export type { RunGateOptions } from './gateRuntime.js';
 import { evaluateCircuitBreaker, hashErrorSignature } from './circuitBreaker.js';
 import { type ResolvedModelBinding, validateModeModelConfig } from './configGate.js';
 import {
@@ -28,9 +36,13 @@ import {
   PLANNER_SYSTEM_PROMPT,
   RESEARCHER_SYSTEM_PROMPT,
   VERIFIER_SYSTEM_PROMPT,
+  wrapUntrustedRepoData,
 } from './prompts.js';
+import { createPlanningEvidence } from './planningEvidence.js';
+import { setCoderAssignment } from './coderAssignment.js';
 import {
   type AgentRoleName,
+  type DeterministicCommandOutput,
   createCoderRegistry,
   createExplorerRegistry,
   createOrchestratorRegistry,
@@ -39,8 +51,6 @@ import {
   createVerifierRegistry,
   extractJsonFromText,
   RoleExecutionError,
-  type RoleSessionUsage,
-  runDeterministicChecks,
   runRoleSession,
   runStructuredJsonRole,
 } from './roleRunner.js';
@@ -53,6 +63,8 @@ import {
   type FsmState,
   type OrchestratorPlanPayload,
   type OrchestratorDecision,
+  type RunBudgetOverride,
+  phaseDependencyErrors,
   validateOrchestratorDecision,
   type PhaseAttemptRecord,
   type PhaseState,
@@ -121,6 +133,7 @@ export interface RunAgentEngineParams {
   mode: RunMode;
   userGoal: string;
   conversationContext?: string;
+  attachments?: MediaAttachment[];
   config: OrthogonalisConfig;
   workspaceCwd: string;
   effort?: EffortLevel;
@@ -129,6 +142,7 @@ export interface RunAgentEngineParams {
   signal?: AbortSignal;
   eventBus?: OrchestratorEventBus;
   llmRunner?: LlmRunner;
+  gates?: RunGateOptions;
   forceSnapshotFallback?: boolean;
   initGitIfMissing?: boolean;
   maxTotalSteps?: number;
@@ -142,7 +156,10 @@ export interface RunAgentEngineParams {
 
 export interface ResumeAgentRunParams {
   conversationContext?: string;
+  attachments?: MediaAttachment[];
   userReply?: string;
+  /** Explicitly authorized higher ceilings for this existing run. A reply alone never changes them. */
+  budgetOverride?: RunBudgetOverride;
   runId: string;
   config: OrthogonalisConfig;
   workspaceCwd: string;
@@ -150,6 +167,7 @@ export interface ResumeAgentRunParams {
   signal?: AbortSignal;
   eventBus?: OrchestratorEventBus;
   llmRunner?: LlmRunner;
+  gates?: RunGateOptions;
   sessionId?: string;
   onBeforeFileMutate?: (absPath: string) => Promise<void>;
   onApprovePlan?: (req: PlanApprovalRequest) => Promise<PlanApprovalDecision>;
@@ -233,47 +251,14 @@ export function shouldSkipInitialResearcher(userGoal: string, manifestDependenci
   return !needsDependencyResearch(userGoal, manifestDependencies);
 }
 
-function addTelemetry(
-  state: AgentRunState,
-  role: string,
-  usage: RoleSessionUsage,
-): AgentRunState {
-  const prev = state.telemetry.by_role[role] ?? {
-    calls: 0,
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_input_tokens: 0,
-    latency_ms: 0,
-  };
-  return {
-    ...state,
-    circuit_breaker: {
-      ...state.circuit_breaker,
-      current_steps: state.circuit_breaker.current_steps + usage.calls,
-    },
-    telemetry: {
-      has_unknown_cost: state.telemetry.has_unknown_cost || usage.hasUnknownCost,
-      by_role: {
-        ...state.telemetry.by_role,
-        [role]: {
-          calls: prev.calls + usage.calls,
-          input_tokens: prev.input_tokens + usage.inputTokens,
-          output_tokens: prev.output_tokens + usage.outputTokens,
-          cached_input_tokens: prev.cached_input_tokens + usage.cachedInputTokens,
-          latency_ms: prev.latency_ms + usage.latencyMs,
-        },
-      },
-      total_cost_usd: state.telemetry.total_cost_usd + usage.costUsd,
-    },
-  };
-}
+const BUDGET_INPUT_PREFIX = 'Run budget: ';
 
-export function totalTokensFromTelemetry(state: AgentRunState): number {
-  let total = 0;
-  for (const r of Object.values(state.telemetry.by_role)) {
-    total += r.input_tokens + r.output_tokens + r.cached_input_tokens;
-  }
-  return total;
+function budgetBlockedState(state: AgentRunState, blockers: string[]): AgentRunState {
+  return { ...state,
+    missingInputs: [...(state.missingInputs ?? []).filter((input) => !input.startsWith(BUDGET_INPUT_PREFIX)),
+      ...blockers.map((blocker) => BUDGET_INPUT_PREFIX + blocker)],
+    circuit_breaker: { ...state.circuit_breaker, tripped: true, trip_reason: blockers.join(' ') },
+  };
 }
 
 /**
@@ -360,20 +345,15 @@ function buildPhasesFromPlan(
 }
 
 function selectNextRunnablePhase(phases: PhaseState[]): PhaseState | null {
-  const verifiedSet = new Set(
-    phases
-      .filter((p) => p.status === 'verified' || p.status === 'skipped')
-      .map((p) => p.phase_id),
-  );
-  for (const ph of phases) {
-    if (ph.status === 'verified' || ph.status === 'skipped' || ph.status === 'blocked') {
-      continue;
-    }
-    if (ph.depends_on.every((dep) => verifiedSet.has(dep))) {
-      return ph;
-    }
-  }
-  return null;
+  const verifiedSet = new Set(phases.filter((p) => p.status === 'verified').map((p) => p.phase_id));
+  return phases.find((p) => (p.status === 'pending' || p.status === 'in_progress' || p.status === 'verifying') &&
+    p.depends_on.every((dep) => verifiedSet.has(dep))) ?? null;
+}
+
+function unresolvedPhaseDetail(phases: PhaseState[]): string | null {
+  const unresolved = phases.filter((p) => p.status !== 'verified');
+  if (unresolved.length) return `Unresolved phases: ${unresolved.map((p) => `${p.phase_id} (${p.status})`).join(', ')}.`;
+  return phases.length === 0 ? 'No accepted phases in the approved plan.' : null;
 }
 
 function toPlanPayloadFromState(state: AgentRunState): OrchestratorPlanPayload {
@@ -400,9 +380,16 @@ function toPlanPayloadFromState(state: AgentRunState): OrchestratorPlanPayload {
   };
 }
 
-export async function runAgentEngine(
-  params: RunAgentEngineParams,
-): Promise<AgentRunState> {
+export async function runAgentEngine(params: RunAgentEngineParams): Promise<AgentRunState> {
+  const runId = params.runId ?? generateRunId(params.mode);
+  const runDir = createRunDirectory(params.workspaceCwd, runId);
+  return withRunLease(runDir, async () => {
+    if (fs.existsSync(path.join(runDir, 'state.json'))) throw new Error(`Run "${runId}" already exists; resume it instead.`);
+    return startAgentRun(params, runId, runDir);
+  });
+}
+
+async function startAgentRun(params: RunAgentEngineParams, runId: string, runDir: string): Promise<AgentRunState> {
   const validation = validateModeModelConfig(params.config, params.mode);
   if (!validation.ok) {
     throw new ModeConfigGateError(
@@ -413,8 +400,6 @@ export async function runAgentEngine(
     );
   }
 
-  const runId = params.runId ?? generateRunId(params.mode);
-  const runDir = createRunDirectory(params.workspaceCwd, runId);
   ensureAgentDirIgnored(params.workspaceCwd);
 
   const vcs = await inspectWorkspaceVcs(params.workspaceCwd, runDir, {
@@ -423,6 +408,7 @@ export async function runAgentEngine(
     signal: params.signal,
   });
   const treeDigest = generateWorkspaceTreeDigest(params.workspaceCwd, runDir);
+  const pdfIds = await indexPdfAttachments(params.attachments);
   const now = new Date().toISOString();
 
   const initialState: AgentRunState = {
@@ -434,6 +420,7 @@ export async function runAgentEngine(
     updated_at: now,
     user_goal: params.userGoal,
     conversation_context: params.conversationContext,
+    ...(pdfIds.length ? { pdf_attachment_ids: pdfIds } : {}),
     auto_approve: Boolean(params.autoApprove),
     sizing_tier: params.mode === 'plan' ? 'small' : 'unclassified',
     execution_strategy: params.mode === 'plan' ? 'per_plan' : 'per_phase',
@@ -473,6 +460,7 @@ export async function runAgentEngine(
     circuit_breaker: {
       max_total_steps: params.maxTotalSteps ?? 120,
       current_steps: 0,
+      budget_tokens_used: 0,
       max_replan_cycles: params.maxReplanCycles ?? 3,
       current_replan_cycles: 0,
       max_token_budget: params.maxTokenBudget !== undefined ? params.maxTokenBudget : 1_500_000,
@@ -505,8 +493,10 @@ export async function runAgentEngine(
     signal: params.signal ?? new AbortController().signal,
     eventBus: params.eventBus ?? new OrchestratorEventBus(),
     llmRunner: params.llmRunner,
+    gates: params.gates,
     sessionId: params.sessionId,
     conversationContext: params.conversationContext,
+    promptImages: params.attachments?.filter(item => !isPdfAttachment(item)),
     onBeforeFileMutate: params.onBeforeFileMutate,
     onApprovePlan: params.onApprovePlan,
     onStatusLog: params.onStatusLog,
@@ -514,13 +504,45 @@ export async function runAgentEngine(
   });
 }
 
-export async function resumeAgentRun(
-  params: ResumeAgentRunParams,
-): Promise<AgentRunState> {
+export async function resumeAgentRun(params: ResumeAgentRunParams): Promise<AgentRunState> {
   const runDir = getRunDir(params.workspaceCwd, params.runId);
+  if (!fs.existsSync(path.join(runDir, 'state.json'))) throw new Error(`Run "${params.runId}" not found.`);
+  return withRunLease(runDir, () => continueAgentRun(params, runDir));
+}
+
+async function continueAgentRun(params: ResumeAgentRunParams, runDir: string): Promise<AgentRunState> {
   const loaded = loadRunState(runDir);
   if (!loaded) {
     throw new Error(`Run "${params.runId}" not found or failed state.json validation.`);
+  }
+  if (loaded.fsm_state === 'COMPLETED' && !unresolvedPhaseDetail(loaded.phases) &&
+      phaseDependencyErrors(loaded.phases).length === 0 &&
+      (!loaded.integration_verification.required || loaded.integration_verification.status === 'passed')) return loaded;
+  let resumedState = params.budgetOverride ? applyRunBudgetOverride(loaded, params.budgetOverride) : loaded;
+  const pdfIds = await indexPdfAttachments(params.attachments);
+  if (pdfIds.length) {
+    resumedState = { ...resumedState, pdf_attachment_ids: [...new Set([...(loaded.pdf_attachment_ids ?? []), ...pdfIds])] };
+  }
+  const ownerReply = params.userReply?.trim() || (pdfIds.length ? 'Review the newly attached PDF files.' : undefined);
+  if (loaded.fsm_state === 'BLOCKED_NEEDS_USER') {
+    if (ownerReply) resumedState = { ...resumedState, ownerResolution: ownerReply, blockerSignatures: [] };
+    const blockers = providerBudgetBlockers(resumedState, loaded.budget_pause?.minimum_tokens);
+    if (blockers.length) return saveRunState(runDir, budgetBlockedState(resumedState, blockers));
+    const ownerStillNeeded = loaded.userQuestion && !resumedState.ownerResolution;
+    if (ownerStillNeeded || (!resumedState.ownerResolution && !params.budgetOverride && !loaded.budget_pause)) {
+      if (!params.budgetOverride) return loaded;
+      return saveRunState(runDir, { ...resumedState,
+        missingInputs: resumedState.missingInputs?.filter((input) => !input.startsWith(BUDGET_INPUT_PREFIX)),
+        circuit_breaker: { ...resumedState.circuit_breaker, tripped: false, trip_reason: null },
+      });
+    }
+    resumedState = { ...resumedState,
+      ...(loaded.budget_pause ? { fsm_state: loaded.budget_pause.return_to } : {}),
+      budget_pause: undefined,
+      userQuestion: undefined,
+      missingInputs: undefined,
+      circuit_breaker: { ...resumedState.circuit_breaker, tripped: false, trip_reason: null },
+    };
   }
   const validation = validateModeModelConfig(params.config, loaded.mode);
   if (!validation.ok) {
@@ -533,17 +555,17 @@ export async function resumeAgentRun(
   }
   const treeDigest = generateWorkspaceTreeDigest(params.workspaceCwd, runDir);
   const existingCp = loadContinuationCheckpoint(runDir);
+  const workspaceEnv = await collectWorkspaceEnv(params.workspaceCwd);
 
-  let resumedState: AgentRunState = {
-    ...loaded,
+  resumedState = {
+    ...resumedState,
     conversation_context: params.conversationContext ?? loaded.conversation_context,
-    ...(params.userReply ? { ownerResolution: params.userReply, blockerSignatures: [] } : {}),
+    ...(ownerReply ? { ownerResolution: ownerReply, blockerSignatures: [] } : {}),
     workspace: {
       ...loaded.workspace,
       workspace_tree_digest_path: treeDigest.path,
     },
   };
-  if (loaded.fsm_state === 'BLOCKED_NEEDS_USER' && !params.userReply?.trim()) return loaded;
   if (
     resumedState.fsm_state === 'ABORTED' ||
     resumedState.fsm_state === 'FAILED' ||
@@ -556,12 +578,10 @@ export async function resumeAgentRun(
       (resumedState.mode === 'orchestrator' &&
         resumedState.discovery.researcher_artifacts.length === 0 &&
         Boolean(validation.resolved.researcher) &&
-        !shouldSkipInitialResearcher(resumedState.user_goal));
+        !shouldSkipInitialResearcher(resumedState.user_goal, workspaceEnv.thirdPartyDependencies));
 
     if (resumedState.phases.length > 0 && resumedState.plan.user_approved) {
-      const allDone = resumedState.phases.every(
-        (p) => p.status === 'verified' || p.status === 'skipped',
-      );
+      const allDone = !unresolvedPhaseDetail(resumedState.phases);
       const anyVerifying = resumedState.phases.some((p) => p.status === 'verifying');
       const resetPhases =
         resumedState.fsm_state === 'BLOCKED_NEEDS_USER'
@@ -610,9 +630,11 @@ export async function resumeAgentRun(
       resumedState = {
         ...resumedState,
         fsm_state:
-          rs === 'approved' || rs === 'skipped' || rs === 'exhausted'
-            ? 'AWAITING_USER_APPROVAL'
-            : 'REVIEWING_PLAN',
+          resumedState.plan.revision_pending || rs === 'revise'
+            ? 'PLANNING'
+            : rs === 'approved' || rs === 'skipped' || rs === 'exhausted'
+              ? 'AWAITING_USER_APPROVAL'
+              : 'REVIEWING_PLAN',
       };
     } else {
       resumedState = {
@@ -631,13 +653,30 @@ export async function resumeAgentRun(
     signal: params.signal ?? new AbortController().signal,
     eventBus: params.eventBus ?? new OrchestratorEventBus(),
     llmRunner: params.llmRunner,
+    gates: params.gates,
     sessionId: params.sessionId ?? existingCp?.sessionId,
     conversationContext: params.conversationContext ?? loaded.conversation_context,
+    promptImages: params.attachments?.filter(item => !isPdfAttachment(item)),
     onBeforeFileMutate: params.onBeforeFileMutate,
     onApprovePlan: params.onApprovePlan,
     onStatusLog: params.onStatusLog,
     initialTreeDigest: treeDigest.digest,
   });
+}
+
+interface GateFailureDetail { command: string; exitCode: number; output: string }
+interface EscalationInput {
+  reason: string;
+  affectedContracts: string[];
+  suggestedChange: string;
+  phase: PhaseState;
+  recentDefects?: VerifierDefect[];
+  deterministicFailures?: GateFailureDetail[];
+}
+interface IntegrationRepairInput {
+  attempt: number;
+  defects: VerifierDefect[];
+  deterministicFailures: GateFailureDetail[];
 }
 
 interface InternalLoopParams {
@@ -649,8 +688,10 @@ interface InternalLoopParams {
   signal: AbortSignal;
   eventBus: OrchestratorEventBus;
   llmRunner?: LlmRunner;
+  gates?: RunGateOptions;
   sessionId?: string;
   conversationContext?: string;
+  promptImages?: MediaAttachment[];
   onBeforeFileMutate?: (absPath: string) => Promise<void>;
   onApprovePlan?: (req: PlanApprovalRequest) => Promise<PlanApprovalDecision>;
   onStatusLog?: (message: string) => void;
@@ -672,7 +713,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     onStatusLog,
   } = ctx;
   const workspaceCwd = ctx.state.workspace.root_path;
-  const fileState = new FileStateCache(120);
+  const pdfScope = openPdfAttachmentScope(ctx.state.pdf_attachment_ids);
+  const gates = createGateRuntime({ workspace: workspaceCwd, runDir, signal, eventBus, options: ctx.gates });
+  const newFileState = () => new FileStateCache(120);
   let state = ctx.state;
   const workspaceEnv = await collectWorkspaceEnv(workspaceCwd);
   await captureBaselineHashes(workspaceCwd, runDir);
@@ -702,7 +745,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             .some((f) => normalizeRepoPath(f, workspaceCwd) === p))?.phase_id ?? plan.phases[0].phase_id })),
       ],
       authorized_test_edits: (plan.authorized_test_edits ?? []).map((p) => normalizeRepoPath(p, workspaceCwd)),
-      phases: plan.phases.map((p) => ({ ...p, owned_paths: p.owned_paths.map((f) => normalizeRepoPath(f, workspaceCwd)) })),
+      phases: plan.phases.map((p) => ({ ...p, owned_paths: p.owned_paths.map((f) => normalizeRepoPath(f, workspaceCwd)),
+        deterministic_checks: [...new Set([...p.deterministic_checks, ...gates.required])] })),
+      integration_checks: ctx.state.mode === 'orchestrator' ? [...new Set([...plan.integration_checks, ...gates.required])] : plan.integration_checks,
     };
   };
   const provenanceFailures = () => verifyBaselineHashes(workspaceCwd, runDir, {
@@ -716,38 +761,60 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       : command);
   const workspaceChecks = (commands: string[]): string[] => {
     const inferred: string[] = [];
+    const projectCommands = commands.filter((command) => !gates.required.includes(command.trim()));
     if (fs.existsSync(path.join(workspaceCwd, 'pyproject.toml'))) {
       const targets = fs.readdirSync(workspaceCwd, { withFileTypes: true })
         .filter((e) => /^[\w.-]+$/.test(e.name) && ((e.isFile() && e.name.endsWith('.py')) ||
           (e.isDirectory() && fs.existsSync(path.join(workspaceCwd, e.name, '__init__.py')))))
         .map((e) => e.name);
-      if (targets.length && !commands.some((c) => /compileall/.test(c))) inferred.push(`python -m compileall -q ${targets.join(' ')}`);
-      if (fs.existsSync(path.join(workspaceCwd, 'tests')) && !commands.some((c) => /pytest/.test(c))) inferred.push('python -m pytest -q');
+      if (targets.length && !projectCommands.some((c) => /compileall/.test(c))) inferred.push(`python -m compileall -q ${targets.join(' ')}`);
+      if (fs.existsSync(path.join(workspaceCwd, 'tests')) && !projectCommands.some((c) => /pytest/.test(c))) inferred.push('python -m pytest -q');
       for (const target of targets) if (fs.existsSync(path.join(workspaceCwd, target, '__main__.py')) &&
-          !commands.some((c) => c.includes('--help'))) inferred.push(`python -m ${target} --help`);
+          !projectCommands.some((c) => c.includes('--help'))) inferred.push(`python -m ${target} --help`);
     }
-    return guardedChecks([...inferred, ...commands]);
+    return guardedChecks([...inferred, ...commands, ...gates.required]);
   };
   const hasSourceOrTestChanges = (diff: { changedFiles: string[]; changedLines: number }): boolean =>
     diff.changedLines > 0 && diff.changedFiles.some((p) => isLegacyTestPath(p) ||
       (!isTestOrDocPath(p) && /\.(?:[cm]?[jt]sx?|py|rs|go|java|c|cc|cpp|h|cs|rb|php|swift|kt|sql|sh|ps1|json|toml|ya?ml|html|css|scss)$/i.test(p)));
   let treeDigest = ctx.initialTreeDigest;
-  let latestPlanPayload: OrchestratorPlanPayload | null =
-    state.phases.length > 0 ? toPlanPayloadFromState(state) : null;
-  let pendingRevisionFeedback: string[] = [];
+  let latestPlanPayload: OrchestratorPlanPayload | null = state.phases.length > 0 ? toPlanPayloadFromState(state) : null;
+  if (latestPlanPayload) {
+    const saved = readArtifactText(workspaceCwd, path.join(runDir, 'artifacts', `plan_v${state.plan.version}.json`));
+    if (saved) {
+      try {
+        const parsed = validateOrchestratorPlanPayload(JSON.parse(saved), {
+          workspaceRoot: workspaceCwd, allowUnlockedPaths: state.workspace.unlocked_contract_paths,
+        });
+        if (parsed.ok) latestPlanPayload = parsed.value;
+      } catch { /* legacy or damaged copy: authoritative phase assignments are still in state.json */ }
+    }
+  }
+  let pendingRevisionFeedback = state.fsm_state === 'PLANNING' ? (state.plan.last_reviewer_defects ?? []) : [];
+  const planningEvidence = createPlanningEvidence(workspaceCwd, runDir);
+  const runRef = (file: string) => path.relative(workspaceCwd, path.join(runDir, file)).replace(/\\/g, '/');
   const unlockedContracts = new Set<string>(state.workspace.unlocked_contract_paths ?? []);
+  const planContext = (phase?: PhaseState) => ({
+    planRef: runRef('PLAN.md'),
+    relevantPhaseContracts: phase ? state.phases.filter((p) => p.phase_id !== phase.phase_id &&
+      (phase.depends_on.includes(p.phase_id) || p.depends_on.includes(phase.phase_id) || p.is_phase_zero))
+      .map((p) => `${p.phase_id} ${p.title}: ${p.spec_summary.slice(0, 300)}; owns ${p.owned_paths.join(', ').slice(0, 300)}`).slice(0, 8) : [],
+  });
   const warmCoderSessions = new Map<string, LlmMessage[]>();
+  const warmCoderFiles = new Map<string, FileStateCache>();
 
   const rootRole: TreeNodeRole = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';
   const coderRole: TreeNodeRole = state.mode === 'orchestrator' ? 'coder' : 'executor';
   let activeAgentRole: TreeNodeRole = rootRole;
 
   const blockForOwner = (question: string, missingInputs: string[] = [question]): AgentRunState => {
-    state = saveRunState(runDir, { ...state, userQuestion: question, missingInputs,
+    const blockers = providerBudgetBlockers(state);
+    state = { ...state, userQuestion: question, missingInputs, ownerResolution: undefined,
       phases: state.phases.map((p) => p.phase_id === state.active_phase_id &&
-        p.status !== 'verified' && p.status !== 'skipped' ? { ...p, status: 'blocked' } : p) });
+        p.status !== 'verified' && p.status !== 'skipped' ? { ...p, status: 'blocked' } : p) };
+    if (blockers.length) state = budgetBlockedState(state, blockers);
     state = emitTransition('BLOCKED_NEEDS_USER');
-    eventBus.emit({ type: 'run_finished', fsmState: 'BLOCKED_NEEDS_USER', summary: question });
+    eventBus.emit({ type: 'run_finished', fsmState: 'BLOCKED_NEEDS_USER', summary: [question, ...blockers].join('\n') });
     return state;
   };
   const refreezeVerifiedPhase = (phase: PhaseState) => {
@@ -802,15 +869,24 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     });
   };
 
-  const recordUsage = (roleKey: string, treeRole: TreeNodeRole, usage: RoleSessionUsage) => {
-    state = saveRunState(runDir, addTelemetry(state, roleKey, usage));
-    eventBus.emit({
-      type: 'node_status',
-      role: treeRole,
-      status: 'active',
-      tokensDelta: usage.totalTokens,
-      costDeltaUsd: usage.costUsd,
-    });
+  let minimumDeniedTokens = 1;
+  const providerOptions = (roleKey: string, treeRole: TreeNodeRole = mapAgentRoleToTreeRole(roleKey as AgentRoleName, state.mode)) => {
+    const { modelRef, provider } = getBinding(roleKey);
+    return {
+      llmRunner,
+      pdfScope,
+      promptImages: roleKey === 'planner' || roleKey === 'orchestrator' ? ctx.promptImages : undefined,
+      attemptBudget: providerAttemptBudget({
+        role: roleKey,
+        pricing: resolveModelPricing({ config, provider, modelId: modelRef.modelId, modelKey: modelRef.key }),
+        read: () => state,
+        persist: (updated) => { state = saveRunState(runDir, updated); },
+        onDenied: (minimum) => { minimumDeniedTokens = Math.max(minimumDeniedTokens, minimum); },
+        onResponse: ({ tokens, costUsd }) => eventBus.emit({
+          type: 'node_status', role: treeRole, status: 'active', tokensDelta: tokens, costDeltaUsd: costUsd,
+        }),
+      }),
+    };
   };
 
   const getBinding = (roleKey: string): ResolvedModelBinding => {
@@ -850,25 +926,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       userPrompt: `${environmentHeader}\n## Discovery Query\n${query}\n\nKeep discovery concise and emit your JSON report promptly.\n\n## Workspace Tree Digest\n${treeDigest}`,
       registry: createExplorerRegistry(),
       workspaceCwd,
-      fileState,
+      fileState: newFileState(),
       signal,
       validator: validateExplorerOutput,
-      llmRunner,
+      ...providerOptions('explorer'),
       maxSteps: 6,
       idleTimeoutMs: 60_000,
       onLog: (line) =>
         eventBus.emit({ type: 'node_status', role: 'explorer', status: 'active', logLine: line }),
-      onUsage: (d) =>
-        eventBus.emit({
-          type: 'node_status',
-          role: 'explorer',
-          status: 'active',
-          tokensDelta: d.tokens,
-          costDeltaUsd: d.costUsd,
-        }),
     });
-
-    state = saveRunState(runDir, addTelemetry(state, 'explorer', res.usage));
     if (res.aborted) {
       return { artifactPath: '', content: '', aborted: true };
     }
@@ -940,25 +1006,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       userPrompt: `External manifest dependencies: ${workspaceEnv.thirdPartyDependencies.join(', ') || '(none)'}.\nVerify only external or unfamiliar dependencies relevant to:\n${topic}\n\nSkip Python standard-library and Node built-in documentation. Do not research unchanged known APIs such as sqlite3, argparse, or zoneinfo. Finalize the JSON report within the role budget.`,
       registry: createResearcherRegistry(),
       workspaceCwd,
-      fileState,
+      fileState: newFileState(),
       signal,
       validator: validateResearcherOutput,
-      llmRunner,
+      ...providerOptions('researcher'),
       maxSteps: 6,
       idleTimeoutMs: 60_000,
       onLog: (line) =>
         eventBus.emit({ type: 'node_status', role: 'researcher', status: 'active', logLine: line }),
-      onUsage: (d) =>
-        eventBus.emit({
-          type: 'node_status',
-          role: 'researcher',
-          status: 'active',
-          tokensDelta: d.tokens,
-          costDeltaUsd: d.costUsd,
-        }),
     });
-
-    state = saveRunState(runDir, addTelemetry(state, 'researcher', res.usage));
     if (res.aborted) return { artifactPath: '', content: '', aborted: true };
     if (!res.ok) {
       eventBus.emit({
@@ -995,16 +1051,14 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     return { artifactPath: relArtifact, content: jsonText, aborted: false };
   };
 
-  const loadDiscoveryArtifacts = () => ({
-    explorer: state.discovery.explorer_artifacts.map((p) => ({
-      name: p,
-      content: readArtifactText(workspaceCwd, p),
-    })),
-    researcher: state.discovery.researcher_artifacts.map((p) => ({
-      name: p,
-      content: readArtifactText(workspaceCwd, p),
-    })),
-  });
+  const loadDiscoveryArtifacts = () => {
+    const excerpts = (paths: string[]) => paths.slice(-3).map((name) => {
+      const text = readArtifactText(workspaceCwd, name);
+      // Every excerpt names its full, readable artifact. Discovery is not the entire workspace.
+      return { name, content: text.length > 3_200 ? `${text.slice(0, 3_200)}\n[Excerpt; read ${name} for the full report.]` : text };
+    });
+    return { explorer: excerpts(state.discovery.explorer_artifacts), researcher: excerpts(state.discovery.researcher_artifacts) };
+  };
 
   const handleAbort = (): AgentRunState => {
     state = emitTransition('ABORTED');
@@ -1016,30 +1070,11 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     return state;
   };
 
-  const checkBudgetBreaker = (): boolean => {
-    const breaker = evaluateCircuitBreaker({
-      breaker: state.circuit_breaker,
-      attemptHistory: [],
-      diffSha256: '',
-      errorSignatureSha256: null,
-      totalTokensUsed: totalTokensFromTelemetry(state),
-    });
-    if (!breaker.tripped) return false;
-    state = saveRunState(runDir, {
-      ...state,
-      circuit_breaker: {
-        ...state.circuit_breaker,
-        tripped: true,
-        trip_reason: breaker.detail,
-      },
-    });
-    state = emitTransition('BLOCKED_NEEDS_USER');
-    eventBus.emit({
-      type: 'run_finished',
-      fsmState: 'BLOCKED_NEEDS_USER',
-      summary: breaker.detail ?? 'Circuit breaker tripped.',
-    });
-    return true;
+  const failRun = (detail: string): AgentRunState => {
+    state = { ...state, failure_detail: detail };
+    state = emitTransition('FAILED');
+    eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: detail });
+    return state;
   };
 
   try {
@@ -1107,8 +1142,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         if (expRes.status === 'rejected') rejectedReasons.push(expRes.reason);
         if (resRes.status === 'rejected') rejectedReasons.push(resRes.reason);
         if (rejectedReasons.length > 0) {
+          const budgetErr = rejectedReasons.find((r) => r instanceof ProviderBudgetExceededError);
           const roleErr = rejectedReasons.find((r) => r instanceof RoleExecutionError);
-          throw roleErr ?? rejectedReasons[0];
+          throw budgetErr ?? roleErr ?? rejectedReasons[0];
         }
         if (
           (expRes.status === 'fulfilled' && expRes.value.aborted) ||
@@ -1186,6 +1222,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           explorerArtifacts: artifacts.explorer,
           researcherArtifacts: artifacts.researcher,
           priorFeedback: pendingRevisionFeedback,
+          observedEvidence: planningEvidence.latest(),
+          rejectedPlan: state.fsm_state === 'PLANNING' && latestPlanPayload ? latestPlanPayload : undefined,
           conversationContext: [conversationContext, state.ownerResolution ? `Owner resolution: ${state.ownerResolution}` : ''].filter(Boolean).join('\n'),
         });
 
@@ -1199,24 +1237,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           userPrompt: userMsg,
           registry,
           workspaceCwd,
-          fileState,
+          fileState: newFileState(),
           signal,
-          llmRunner,
+          ...providerOptions(plannerKey, rootRole),
           maxSteps: 14,
           shouldStopAfterToolBatch: () => submittedPlan !== null || submittedDecision !== null,
+          onMessagesUpdated: planningEvidence.collect,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: rootRole, status: 'active', logLine: l }),
-          onUsage: (d) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: rootRole,
-              status: 'active',
-              tokensDelta: d.tokens,
-              costDeltaUsd: d.costUsd,
-            }),
         });
-
-        recordUsage(plannerKey, rootRole, session.usage);
         if (session.aborted) return handleAbort();
         const initialDecision = submittedDecision ?? (() => {
           const parsed = extractJsonFromText(session.finalText);
@@ -1248,19 +1277,14 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             userPrompt: `${userMsg}\n\nEmit ONLY a valid JSON object matching OrchestratorPlanPayload.`,
             registry: new (await import('../tools/registry.js')).ToolRegistry(),
             workspaceCwd,
-            fileState,
+            fileState: newFileState(),
             signal,
             validator: (value) => validateOrchestratorPlanPayload(value, { workspaceRoot: workspaceCwd }),
-            llmRunner,
+            ...providerOptions(plannerKey, rootRole),
             maxSteps: 1,
           });
-          recordUsage(plannerKey, rootRole, repair.usage);
           if (repair.aborted) return handleAbort();
-          if (!repair.ok) {
-            state = emitTransition('FAILED');
-            eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: repair.error });
-            return state;
-          }
+          if (!repair.ok) return failRun(repair.error);
           submittedPlan = repair.value;
         }
 
@@ -1293,6 +1317,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           }
         }
         latestPlanPayload = submittedPlan;
+        writeJsonArtifact(workspaceCwd, runDir, `plan_v${state.plan.version + 1}`, submittedPlan);
         freezeContractHashes(workspaceCwd, runDir, submittedPlan.locked_contract_paths);
         pendingRevisionFeedback = [];
         const phases = buildPhasesFromPlan(submittedPlan, state.mode);
@@ -1314,6 +1339,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           plan: {
             ...state.plan,
             version: state.plan.version + 1,
+            revision_pending: false,
             reviewer_status:
               state.mode === 'plan' || submittedPlan.sizing_tier === 'small'
                 ? 'skipped'
@@ -1382,21 +1408,26 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           config,
           effort,
           systemPrompt: PLAN_REVIEWER_SYSTEM_PROMPT,
-          userPrompt: environmentHeader + `\n## Measured Workspace Inventory\n${treeDigest}\n` +
-            `## Measured SHA-256 Provenance Manifest\n${JSON.stringify({ path: path.relative(workspaceCwd, path.join(runDir, 'baseline_hashes.json')).replace(/\\/g, '/'), files: baselineFiles })}\n` +
-            buildPlanReviewerUserMessage({
-            userGoal: state.user_goal,
-            explorerArtifacts: artifacts.explorer,
-            researcherArtifacts: artifacts.researcher,
-            plan: latestPlanPayload,
-          }),
+          userPrompt: environmentHeader + `\n## Measured Workspace Inventory\n${wrapUntrustedRepoData('workspace_tree', treeDigest.slice(0, 6_000))}\n` +
+            `## Measured SHA-256 Provenance Manifest\n${wrapUntrustedRepoData('provenance', JSON.stringify({
+              path: runRef('baseline_hashes.json'), fileCount: Object.keys(baselineFiles).length,
+              paths: Object.keys(baselineFiles).slice(0, 24),
+            }))}\n` + buildPlanReviewerUserMessage({
+              userGoal: state.user_goal,
+              explorerArtifacts: artifacts.explorer,
+              researcherArtifacts: artifacts.researcher,
+              observedEvidence: planningEvidence.latest(),
+              priorFeedback: state.plan.last_reviewer_defects,
+              plan: latestPlanPayload,
+            }),
           registry: createPlanReviewerRegistry(),
           workspaceCwd,
-          fileState,
+          fileState: newFileState(),
           signal,
           validator: validatePlanReviewerOutput,
-          llmRunner,
-          maxSteps: 1,
+          ...providerOptions('plan_reviewer'),
+          maxSteps: 3,
+          onMessagesUpdated: planningEvidence.collect,
           onLog: (l) =>
             eventBus.emit({
               type: 'node_status',
@@ -1404,17 +1435,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               status: 'active',
               logLine: l,
             }),
-          onUsage: (d) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: 'plan_reviewer',
-              status: 'active',
-              tokensDelta: d.tokens,
-              costDeltaUsd: d.costUsd,
-            }),
         });
-
-        recordUsage('plan_reviewer', 'plan_reviewer', reviewRes.usage);
         if (reviewRes.aborted) return handleAbort();
 
         if (!reviewRes.ok) {
@@ -1459,6 +1480,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
                 ...state.plan,
                 review_iterations: nextIter,
                 reviewer_status: 'revise',
+                revision_pending: true,
                 last_reviewer_defects: defects,
               },
             });
@@ -1528,6 +1550,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             fsm_state: 'PLANNING',
             plan: {
               ...state.plan,
+              last_reviewer_defects: pendingRevisionFeedback,
+              revision_pending: true,
               reviewer_status:
                 state.mode === 'plan' || state.sizing_tier === 'small' ? 'skipped' : 'pending',
             },
@@ -1545,6 +1569,20 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     // ------------------------------------------------------------------
     // 3. PER-PHASE EXECUTION & VERIFICATION LOOP
     // ------------------------------------------------------------------
+    if (state.fsm_state === 'ESCALATED_TO_ORCHESTRATOR') {
+      let stored: Omit<EscalationInput, 'phase'> & { phaseId: string };
+      try {
+        stored = JSON.parse(readArtifactText(workspaceCwd, runRef('artifacts/pending_escalation.json')));
+      } catch { return failRun('The checkpoint has no readable escalation input.'); }
+      const phase = state.phases.find((p) => p.phase_id === stored.phaseId);
+      if (!phase) return failRun(`Unresolved escalation phase: ${stored.phaseId}.`);
+      const result = await handleEscalation({ ...stored, phase }, true);
+      if (result === 'aborted') return handleAbort();
+      if (result === 'blocked') return state;
+    }
+    execution: for (;;) {
+    const graphErrors = phaseDependencyErrors(state.phases);
+    if (graphErrors.length) return failRun(graphErrors.join(' '));
     while (true) {
       if (signal.aborted) return handleAbort();
 
@@ -1603,6 +1641,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       const coderKey = state.mode === 'orchestrator' ? 'coder' : 'executor';
       const coderBinding = getBinding(coderKey);
       const coderSessionKey = phase.coder_session_id!;
+      const coderFiles = warmCoderFiles.get(coderSessionKey) ?? newFileState();
+      warmCoderFiles.set(coderSessionKey, coderFiles);
       let warmMessages = warmCoderSessions.get(coderSessionKey);
       let hydratedFromDisk = false;
       if (!warmMessages && isResumingInProgressPhase && hadExistingCoderSession) {
@@ -1618,15 +1658,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         warmCoderSessions.set(coderSessionKey, warmMessages);
       }
 
-      let pendingCoderPrompt = environmentHeader + '\n' + buildCoderPhaseUserMessage({
-        userGoal: state.user_goal,
-        phase,
-        planMarkdown: readPlanMarkdown(runDir),
-        decisionsMarkdown: readDecisionsMarkdown(runDir),
-        workspaceDigest: treeDigest,
-        lockedContractPaths: state.workspace.locked_contract_paths,
-      });
-
+      let continuationBlock = '';
       if (isResumingInProgressPhase && phase.git_base_ref) {
         const partialDiff = await computePhaseDiff(
           workspaceCwd,
@@ -1636,7 +1668,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         );
         const cp = loadContinuationCheckpoint(runDir);
         if (partialDiff.changedFiles.length > 0 || cp || hydratedFromDisk) {
-          const continuationBlock = [
+          continuationBlock = [
             '## Continuation Context (Resumed After Interruption)',
             cp
               ? `- Last checkpointed action (${cp.updatedAt}): ${cp.lastAction}`
@@ -1651,9 +1683,6 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
                 ]
               : []),
           ].join('\n');
-          pendingCoderPrompt = hydratedFromDisk
-            ? `${continuationBlock}\n\nContinue implementing ${phase.phase_id} (${phase.title}) from where you left off without repeating completed work. Run all deterministic checks and call \`pass_over\` when ready.`
-            : `${continuationBlock}\n\n${pendingCoderPrompt}`;
           eventBus.emit({
             type: 'node_status',
             role: coderRole,
@@ -1664,9 +1693,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
       }
 
-      if (state.ownerResolution) pendingCoderPrompt += `\n\n## Owner Resolution\n${state.ownerResolution}`;
       let phaseFinished = false;
       let skipCoderForVerifierResume = resumingVerifier;
+      let forceFullAttempt = false;
       while (!phaseFinished) {
         if (signal.aborted) return handleAbort();
 
@@ -1684,7 +1713,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             logLine: `◌ Resuming verification directly on Verifier for ${phase.phase_id}`,
           });
         } else {
-          if (checkBudgetBreaker()) return state;
+          // The shared ledger enforces limits on model dispatch, not on deterministic work.
           activeAgentRole = coderRole;
 
           setEdge(
@@ -1708,6 +1737,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           });
 
           const coderRegistry = createCoderRegistry({
+            authoritativeChecks: workspaceChecks(phase.deterministic_checks),
             onPassOver: (p) => {
               passOverPayload = p;
             },
@@ -1720,6 +1750,24 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             for (const tool of coderRegistry.listAll()) if (!allowed.has(tool.name)) coderRegistry.unregister(tool.name);
           }
 
+          const assignment = {
+            userGoal: state.user_goal,
+            phase: { ...phase, deterministic_checks: [...new Set(workspaceChecks(phase.deterministic_checks))] },
+            ...planContext(phase),
+            decisionsMarkdown: readDecisionsMarkdown(runDir).slice(-2_000),
+            workspaceDigest: runRef('workspace-tree.txt'),
+            lockedContractPaths: state.workspace.locked_contract_paths,
+          };
+          const pendingDefects = extractRetryBlockingDefects(phase).priorDefects;
+          const gateFailures = phase.local_retry_count > 0 ? phase.pending_gate_failures ?? [] : [];
+          const assignmentBody = pendingDefects.length || gateFailures.length
+            ? buildCoderRetryUserMessage({ assignment, attempt: phase.attempt_history.length + 1,
+              defects: pendingDefects, deterministicFailures: gateFailures })
+            : buildCoderPhaseUserMessage(assignment);
+          setCoderAssignment(warmMessages, [environmentHeader, assignmentBody,
+            state.ownerResolution ? `## Owner Resolution\n${state.ownerResolution}` : ''].filter(Boolean).join('\n\n'));
+          const resumeNote = continuationBlock;
+          continuationBlock = '';
           const recentCheckpointActions: string[] = [];
           const coderRes = await runRoleSession({
             role: coderKey as AgentRoleName,
@@ -1727,13 +1775,13 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             config,
             effort,
             systemPrompt: CODER_SYSTEM_PROMPT,
-            userPrompt: pendingCoderPrompt,
+            userPrompt: resumeNote, // Current assignment is already pinned ahead of the warm transcript.
             warmMessages,
             registry: coderRegistry,
             workspaceCwd,
-            fileState,
+            fileState: coderFiles,
             signal,
-            llmRunner,
+            ...providerOptions(coderKey, coderRole),
             maxSteps: 20,
             shouldStopAfterToolBatch: () =>
               passOverPayload !== null || escalatedPayload !== null,
@@ -1762,17 +1810,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               }),
             onLog: (l) =>
               eventBus.emit({ type: 'node_status', role: coderRole, status: 'active', logLine: l }),
-            onUsage: (d) =>
-              eventBus.emit({
-                type: 'node_status',
-                role: coderRole,
-                status: 'active',
-                tokensDelta: d.tokens,
-                costDeltaUsd: d.costUsd,
-              }),
           });
-
-          recordUsage(coderKey, coderRole, coderRes.usage);
           if (coderRes.aborted) return handleAbort();
         }
 
@@ -1892,14 +1930,50 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           ...baselineViolations.map((p) => `LEGACY_MUTATION: unauthorized test/contract edit: ${p}\n${preCheckDiff.diffText
             .split(/(?=^diff --git |^--- )/m).filter((chunk) => chunk.includes(p)).join('\n').slice(0, 8000)}`),
         ];
-        const detOutputs = guardFailures.length ? guardFailures.map((failure) => ({
+        const phaseChecks = workspaceChecks(phase.deterministic_checks);
+        const retryCtx = extractRetryBlockingDefects(phase);
+        const isRetryLocked = retryCtx.priorDefects.length > 0;
+        let fixDiff: Awaited<ReturnType<typeof computePhaseDiff>> | null = null;
+        if (isRetryLocked && retryCtx.priorAttemptRef) {
+          try { fixDiff = await computePhaseDiff(workspaceCwd, runDir, state.workspace.vcs_mode, retryCtx.priorAttemptRef); }
+          catch { /* an unavailable reference cannot justify a narrow retry */ }
+        }
+        const prior = phase.attempt_history.at(-1);
+        const phaseGateName = (attempt: number) => `phase_${phase.phase_id}_gates_${attempt}`;
+        const repairContextName = (attempt: number) => `phase_${phase.phase_id}_signature_${attempt}`;
+        let priorGateEvidenceRef: string | undefined;
+        let focused: DeterministicCommandOutput | null = null;
+        if (!forceFullAttempt && !guardFailures.length && !preCheckDiff.truncated && phase.kind === 'mutation' &&
+          !phase.is_phase_zero && prior?.deterministic_passed && prior.verifier_verdict === 'LOCAL_FAIL' &&
+          prior.attempt_ref === retryCtx.priorAttemptRef && fixDiff) {
+          const candidate = matchSignatureOnlyRetry(fixDiff, retryCtx.priorDefects, phase.owned_paths, state.workspace.locked_contract_paths);
+          if (candidate?.expectedAnnotation) {
+            const evidenceRef = runRef(`artifacts/${phaseGateName(prior.attempt)}.json`);
+            const priorEvidence = readArtifactText(workspaceCwd, evidenceRef);
+            try {
+              const anchor = gates.loadEvidence(repairContextName(prior.attempt)) as {
+                planVersion: number; attemptRef: string; file: string; gateSha256: string; context: string;
+              } | null;
+              if (anchor?.planVersion === state.plan.version && anchor.attemptRef === retryCtx.priorAttemptRef &&
+                anchor.file === candidate.path && anchor.gateSha256 === crypto.createHash('sha256').update(priorEvidence).digest('hex') &&
+                anchor.context === await gates.repairContext(phaseChecks, candidate.path)) {
+                const result = await gates.checkSignature(candidate, phase.phase_id);
+                if (result?.passed && anchor.context === await gates.repairContext(phaseChecks, candidate.path)) {
+                  focused = result;
+                  priorGateEvidenceRef = evidenceRef;
+                }
+              }
+            } catch { /* invalid, missing, or changed evidence requires the ordinary full gate */ }
+          }
+        }
+        const phaseGate = guardFailures.length ? { stable: false, acceptancePassed: false, outputs: guardFailures.map((failure) => ({
           command: failure.split(':')[0], exitCode: 1, stdout: '', stderr: failure,
           passed: false, durationMs: 0, aborted: false,
-        })) : await runDeterministicChecks(
-          workspaceChecks(phase.deterministic_checks),
-          workspaceCwd,
-          signal,
-        );
+        })) } : focused ? { stable: false, acceptancePassed: false, outputs: [focused] } : await gates.run(phaseChecks, phase.phase_id);
+        const detOutputs = phaseGate.outputs;
+        const gateArtifact = writeJsonArtifact(workspaceCwd, runDir, phaseGateName(retryCtx.attemptNumber), {
+          planVersion: state.plan.version, phase: phase.phase_id, focused: Boolean(focused), outputs: detOutputs,
+        });
         for (const d of detOutputs) {
           const detOut = [d.stdout, d.stderr].filter((s) => s.trim()).join('\n').trim();
           eventBus.emit({
@@ -1926,7 +2000,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             attemptHistory: phase.attempt_history,
             diffSha256: preCheckDiff.diffSha256,
             errorSignatureSha256: errSig,
-            totalTokensUsed: totalTokensFromTelemetry(state),
+            ignoreProviderBudget: true,
           });
 
           const attemptRec: PhaseAttemptRecord = {
@@ -1981,12 +2055,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             ...phase,
             status: 'in_progress',
             local_retry_count: phase.local_retry_count + 1,
+            pending_gate_failures: detFailureDetails.slice(0, 6).map((f) => ({ ...f, output: f.output.slice(-4_000) })),
             attempt_history: [...phase.attempt_history, attemptRec],
-          });
-          pendingCoderPrompt = buildCoderRetryUserMessage({
-            attempt: phase.attempt_history.length + 1,
-            defects: [],
-            deterministicFailures: detFailureDetails,
           });
           continue;
         }
@@ -2005,7 +2075,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
 
         // 3d. Deterministic Autoclassify Router
-        const route = classifyVerifierTier({
+        const route = focused && state.mode === 'orchestrator'
+          ? { tier: 'medium' as const, reasons: ['focused_signature_retry'] }
+          : classifyVerifierTier({
           mode: state.mode,
           verifierModelConfigured:
             state.mode === 'orchestrator' ? true : Boolean(resolvedModels.verifier),
@@ -2019,6 +2091,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           diffText: diff.diffText,
           lockedContractPaths: state.workspace.locked_contract_paths,
           deterministicPassed: detPassed,
+          allowSmallSkip: phase.kind === 'mutation' && phaseGate.acceptancePassed && !diff.truncated &&
+            diff.excludedStatLines.length === 0 && preCheckDiff.diffSha256 === diff.diffSha256,
           mediumFirst: true,
           priorMediumRejection: phase.attempt_history.some((a) => a.verifier_tier === 'medium' && a.verifier_verdict !== 'PASS'),
         });
@@ -2061,6 +2135,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             attempt_history: [...phase.attempt_history, attemptRec],
           });
           warmCoderSessions.delete(coderSessionKey);
+          warmCoderFiles.delete(coderSessionKey);
 
           refreezeVerifiedPhase(phase);
           eventBus.emit({
@@ -2120,26 +2195,25 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           logLine: `◌ Auditing ${phase.phase_id} (${route.tier.toUpperCase()}: ${route.reasons.join(', ')})`,
         });
 
-        // STRICT FRESH CONTEXT: zero Coder history, harness-computed diff & outputs only
-        const retryCtx = extractRetryBlockingDefects(phase);
-        const isRetryLocked = retryCtx.priorDefects.length > 0;
-        let fixDiff: Awaited<ReturnType<typeof computePhaseDiff>> | null = null;
-        if (isRetryLocked && retryCtx.priorAttemptRef) {
-          try {
-            fixDiff = await computePhaseDiff(
-              workspaceCwd,
-              runDir,
-              state.workspace.vcs_mode,
-              retryCtx.priorAttemptRef,
-            );
-          } catch {
-            fixDiff = null;
+        // Verifiers get harness ground truth, never Coder history. Gate side effects may
+        // require recomputing a normal repair diff; a focused probe may not change it at all.
+        if (preCheckDiff.diffSha256 !== diff.diffSha256) {
+          if (focused) {
+            forceFullAttempt = true;
+            skipCoderForVerifierResume = true;
+            continue;
+          }
+          if (retryCtx.priorAttemptRef) {
+            fixDiff = await computePhaseDiff(workspaceCwd, runDir, state.workspace.vcs_mode, retryCtx.priorAttemptRef).catch(() => null);
           }
         }
-
+        const cumulativeDiffRef = focused && priorGateEvidenceRef
+          ? writeJsonArtifact(workspaceCwd, runDir, `phase_${phase.phase_id}_diff_${retryCtx.attemptNumber}`, diff)
+          : undefined;
         const verifierPrompt = buildVerifierUserMessage({
-          planMarkdown: readPlanMarkdown(runDir),
-          workspaceDigest: ctx.initialTreeDigest,
+          ...(cumulativeDiffRef && priorGateEvidenceRef ? { narrowRetry: { cumulativeDiffRef, priorGateEvidenceRef } } : {}),
+          ...planContext(phase),
+          workspaceDigest: runRef('workspace-tree.txt'),
           verificationScope: 'PHASE',
           state,
           phase,
@@ -2175,29 +2249,23 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           userPrompt: verifierPrompt,
           registry: createVerifierRegistry(),
           workspaceCwd,
-          fileState,
+          fileState: newFileState(),
           signal,
           validator: validateVerifierOutput,
-          llmRunner,
+          ...providerOptions(verifierKey, 'verifier'),
           maxSteps: 5,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
-          onUsage: (d) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: 'verifier',
-              status: 'active',
-              tokensDelta: d.tokens,
-              costDeltaUsd: d.costUsd,
-            }),
         });
 
-        recordUsage(verifierKey, 'verifier', verRes.usage);
         if (verRes.aborted) return handleAbort();
         if (!verRes.ok) {
-          state = emitTransition('FAILED');
-          eventBus.emit({ type: 'run_finished', fsmState: 'FAILED', summary: verRes.error });
-          return state;
+          if (focused) {
+            forceFullAttempt = true;
+            skipCoderForVerifierResume = true;
+            continue;
+          }
+          return failRun(verRes.error);
         }
 
         const verdict = verRes.value;
@@ -2206,6 +2274,11 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           isRetryLocked ? retryCtx.priorDefects : null,
         );
         const hasBlockingDefect = effectiveBlockingDefects.length > 0;
+        if (focused && !hasBlockingDefect && verdict.verdict !== 'PASS') {
+          forceFullAttempt = true;
+          skipCoderForVerifierResume = true;
+          continue;
+        }
         const effectivePass =
           !hasBlockingDefect && (verdict.verdict === 'PASS' || isRetryLocked || verdict.defects.length > 0);
 
@@ -2243,6 +2316,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
             attempt_history: [...phase.attempt_history, attemptRec],
           });
           warmCoderSessions.delete(coderSessionKey);
+          warmCoderFiles.delete(coderSessionKey);
 
           if (phase.is_phase_zero || state.workspace.scaffolded_paths?.some((p) => p.owner_phase_id === phase.phase_id)) {
             const downstreamOwned = new Set(
@@ -2345,7 +2419,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           attemptHistory: phase.attempt_history,
           diffSha256: diff.diffSha256,
           errorSignatureSha256: errSig,
-          totalTokensUsed: totalTokensFromTelemetry(state),
+          ignoreProviderBudget: true,
         });
 
         const attemptNum = phase.attempt_history.length + 1;
@@ -2364,6 +2438,18 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           }
         }
 
+        if (attemptRef && phaseGate.stable && !phase.is_phase_zero && !diff.truncated && retryDefects.length === 1) {
+          const finding = retryDefects[0];
+          const file = finding.location.replace(/:\d+(?::\d+)?(?:-\d+)?$/, '');
+          if (finding.category === 'contract_violation' && finding.required_fix.includes('->') &&
+              file.endsWith('.py') && phase.owned_paths.includes(file) && !state.workspace.locked_contract_paths.includes(file)) {
+            const context = await gates.repairContext(phaseChecks, file);
+            if (context) gates.saveEvidence(repairContextName(attemptNum), {
+              planVersion: state.plan.version, attemptRef, file, context,
+              gateSha256: crypto.createHash('sha256').update(readArtifactText(workspaceCwd, gateArtifact)).digest('hex'),
+            });
+          }
+        }
         const attemptRec: PhaseAttemptRecord = {
           attempt: attemptNum,
           timestamp: new Date().toISOString(),
@@ -2416,11 +2502,12 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           break;
         }
 
-        // Route defects directly back to the SAME warm Coder session
+        // The active findings live in state, not in a trimmable retry message.
         updatePhase({
           ...phase,
           status: 'in_progress',
           local_retry_count: phase.local_retry_count + 1,
+          pending_gate_failures: undefined,
           attempt_history: [...phase.attempt_history, attemptRec],
         });
         setEdge(
@@ -2440,19 +2527,15 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
               .join(' | ') || 'see defects'
           }`,
         });
-
-        pendingCoderPrompt = buildCoderRetryUserMessage({
-          attempt: phase.attempt_history.length + 1,
-          defects: retryDefects,
-          deterministicFailures: [],
-        });
       }
     }
 
     // ------------------------------------------------------------------
     // 4. FINAL INTEGRATION VERIFICATION
     // ------------------------------------------------------------------
-    if (state.integration_verification.required) {
+    const unresolved = unresolvedPhaseDetail(state.phases);
+    if (unresolved) return failRun(unresolved);
+    if (state.integration_verification.required && state.integration_verification.status !== 'passed') {
       if (signal.aborted) return handleAbort();
 
       let priorIntegrationDefects: VerifierDefect[] =
@@ -2481,14 +2564,23 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         }
       }
 
-      while (state.integration_verification.required) {
-        if (checkBudgetBreaker()) return state;
+      while (state.integration_verification.required && state.integration_verification.status !== 'passed') {
+        if (unresolvedPhaseDetail(state.phases)) continue execution;
         emitTransition('INTEGRATION_VERIFYING');
-        const intOutputs = await runDeterministicChecks(
-          workspaceChecks(state.integration_verification.commands),
-          workspaceCwd,
-          signal,
-        );
+        if (state.integration_verification.repair_pending) {
+          let repair: IntegrationRepairInput;
+          try {
+            repair = JSON.parse(readArtifactText(workspaceCwd, runRef('artifacts/pending_integration_repair.json')));
+          } catch { return failRun('The checkpoint has no readable integration repair input.'); }
+          if (repair.attempt !== state.integration_verification.retries) return failRun('The integration repair input is out of date.');
+          const result = await runIntegrationRepair(repair);
+          if (result === 'aborted') return handleAbort();
+          if (result === 'blocked') return state;
+          priorIntegrationDefects = state.integration_verification.blocking_defects ?? [];
+          priorIntegrationRef = state.integration_verification.attempt_ref ?? null;
+          continue;
+        }
+        const { outputs: intOutputs } = await gates.run(workspaceChecks(state.integration_verification.commands), null);
         if (signal.aborted || intOutputs.some((o) => o.aborted)) {
           return handleAbort();
         }
@@ -2547,8 +2639,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
         });
 
         const intPrompt = buildVerifierUserMessage({
-          planMarkdown: readPlanMarkdown(runDir),
-          workspaceDigest: ctx.initialTreeDigest,
+          ...planContext(),
+          workspaceDigest: runRef('workspace-tree.txt'),
           verificationScope: 'INTEGRATION',
           state,
           decisionsMarkdown: readDecisionsMarkdown(runDir),
@@ -2586,25 +2678,16 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           userPrompt: intPrompt,
           registry: createVerifierRegistry(),
           workspaceCwd,
-          fileState,
+          fileState: newFileState(),
           signal,
           validator: validateVerifierOutput,
-          llmRunner,
+          ...providerOptions('verifier_high', 'verifier'),
           maxSteps: 6,
           idleTimeoutMs: 120_000,
           onLog: (l) =>
             eventBus.emit({ type: 'node_status', role: 'verifier', status: 'active', logLine: l }),
-          onUsage: (d) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: 'verifier',
-              status: 'active',
-              tokensDelta: d.tokens,
-              costDeltaUsd: d.costUsd,
-            }),
         });
 
-        recordUsage('verifier_high', 'verifier', intVer.usage);
         if (intVer.aborted) return handleAbort();
 
         const reportRel = intVer.ok
@@ -2698,118 +2781,37 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           return state;
         }
 
-        state = saveRunState(runDir, {
-          ...state,
-          integration_verification: {
-            ...state.integration_verification,
-            status: 'running',
-            retries: nextRetry,
-            last_report_path: reportRel,
-            blocking_defects: intEffectiveBlocking,
-            attempt_ref: null,
-          },
-        });
-
-        if (checkBudgetBreaker()) return state;
-
-        // Dispatch Coder once to fix integration wiring defects
-        const coderBinding = getBinding('coder');
-        const allDefects: VerifierDefect[] = intVer.ok ? intVer.value.defects : [];
-        const defects: VerifierDefect[] =
-          intEffectiveBlocking.length > 0 ? intEffectiveBlocking : allDefects;
-        priorIntegrationDefects = intEffectiveBlocking;
-        try {
-          priorIntegrationRef = await captureCheckpoint(
-            workspaceCwd,
-            runDir,
-            state.workspace.vcs_mode,
-            `integration_attempt_${nextRetry}`,
-            signal,
-          );
-        } catch {
-          priorIntegrationRef = null;
-        }
-        state = saveRunState(runDir, {
-          ...state,
-          integration_verification: {
-            ...state.integration_verification,
-            attempt_ref: priorIntegrationRef,
-          },
-        });
-
-        let intPassOver = false;
-        let intEscalatedPayload: EscalateBlockerPayload | null = null;
-        activeAgentRole = coderRole;
-        const fixRes = await runRoleSession({
-          role: 'coder',
-          binding: coderBinding,
-          config,
-          effort,
-          systemPrompt: CODER_SYSTEM_PROMPT,
-          userPrompt: environmentHeader + `\n## Original Goal\n${state.user_goal}\n## Approved Plan\n${readPlanMarkdown(runDir)}\n` +
-            (state.ownerResolution ? `## Owner Resolution\n${state.ownerResolution}\n` : '') + buildCoderRetryUserMessage({
-            attempt: nextRetry,
-            defects,
-            deterministicFailures: detFails,
-          }),
-          registry: createCoderRegistry({
-            onPassOver: () => {
-              intPassOver = true;
-            },
-            onEscalateBlocker: (e) => {
-              intEscalatedPayload = e;
-            },
-          }),
-          workspaceCwd,
-          fileState,
-          signal,
-          llmRunner,
-          maxSteps: 14,
-          shouldStopAfterToolBatch: () => intPassOver || intEscalatedPayload !== null,
-          onBeforeFileMutate,
-          onToolOutput: ({ output }) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: coderRole,
-              status: 'active',
-              outputText: output,
-            }),
-          onLog: (l) =>
-            eventBus.emit({ type: 'node_status', role: 'coder', status: 'active', logLine: l }),
-          onUsage: (d) =>
-            eventBus.emit({
-              type: 'node_status',
-              role: 'coder',
-              status: 'active',
-              tokensDelta: d.tokens,
-              costDeltaUsd: d.costUsd,
-            }),
-        });
-        recordUsage('coder', 'coder', fixRes.usage);
-        if (fixRes.aborted) return handleAbort();
-
-        if (intEscalatedPayload !== null) {
-          const esc = intEscalatedPayload as EscalateBlockerPayload;
-          const anchorPhase = state.phases[state.phases.length - 1];
-          if (anchorPhase) {
-            const escRes = await handleEscalation({
-              reason: esc.reason,
-              affectedContracts: esc.affected_contracts,
-              suggestedChange: esc.suggested_change,
-              phase: anchorPhase,
-              recentDefects: defects,
-              deterministicFailures: detFails,
-            });
-            if (escRes === 'aborted') return handleAbort();
-            if (escRes === 'blocked') return state;
-          }
-        }
+        const attemptRef = await captureCheckpoint(workspaceCwd, runDir, state.workspace.vcs_mode,
+          `integration_attempt_${nextRetry}`, signal).catch(() => null);
+        const repair: IntegrationRepairInput = {
+          attempt: nextRetry,
+          defects: intEffectiveBlocking.length > 0 ? intEffectiveBlocking : intVer.ok ? intVer.value.defects : [],
+          deterministicFailures: detFails,
+        };
+        writeJsonArtifact(workspaceCwd, runDir, 'pending_integration_repair', repair);
+        state = saveRunState(runDir, { ...state, integration_verification: {
+          ...state.integration_verification,
+          repair_pending: true,
+          status: 'running',
+          retries: nextRetry,
+          last_report_path: reportRel,
+          blocking_defects: intEffectiveBlocking,
+          attempt_ref: attemptRef,
+        } });
       }
     }
 
     // ------------------------------------------------------------------
     // 5. COMPLETED
     // ------------------------------------------------------------------
+    const incomplete = unresolvedPhaseDetail(state.phases);
+    if (incomplete) return failRun(incomplete);
+    if (state.integration_verification.required && state.integration_verification.status !== 'passed') {
+      return failRun('Required integration verification has not passed.');
+    }
+    break execution;
+    }
+    state = saveRunState(runDir, { ...state, failure_detail: undefined, budget_pause: undefined });
     state = emitTransition('COMPLETED', { activePhaseId: null });
     eventBus.emit({
       type: 'run_finished',
@@ -2819,6 +2821,16 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     });
     return state;
   } catch (err) {
+    if (err instanceof ProviderBudgetExceededError) {
+      const blockers = providerBudgetBlockers(state, minimumDeniedTokens);
+      state = budgetBlockedState({ ...state,
+        budget_pause: { return_to: state.fsm_state, minimum_tokens: minimumDeniedTokens },
+      }, blockers.length ? blockers : [err.message]);
+      state = emitTransition('BLOCKED_NEEDS_USER');
+      eventBus.emit({ type: 'run_finished', fsmState: 'BLOCKED_NEEDS_USER', interruptedRole: activeAgentRole,
+        summary: [state.userQuestion, state.circuit_breaker.trip_reason].filter(Boolean).join('\n') });
+      return state;
+    }
     if (signal.aborted) {
       return handleAbort();
     }
@@ -2873,22 +2885,46 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     throw err;
   }
 
-  async function handleEscalation(escParams: {
-    reason: string;
-    affectedContracts: string[];
-    suggestedChange: string;
-    phase: PhaseState;
-    recentDefects?: VerifierDefect[];
-    deterministicFailures?: Array<{ command: string; exitCode: number; output: string }>;
-  }): Promise<'replanned' | 'blocked' | 'aborted'> {
+  async function runIntegrationRepair(repair: IntegrationRepairInput): Promise<'repaired' | 'replanned' | 'blocked' | 'aborted'> {
+    let handedOff = false;
+    let escalation: EscalateBlockerPayload | null = null;
+    activeAgentRole = coderRole;
+    const result = await runRoleSession({
+      role: 'coder', binding: getBinding('coder'), config, effort,
+      systemPrompt: CODER_SYSTEM_PROMPT,
+      userPrompt: [environmentHeader, `## Original Goal\n${state.user_goal}`, `## Approved Plan Reference\n${runRef('PLAN.md')}`,
+        state.ownerResolution ? `## Owner Resolution\n${state.ownerResolution}` : '', buildCoderRetryUserMessage(repair)].join('\n\n'),
+      registry: createCoderRegistry({
+        authoritativeChecks: workspaceChecks(state.integration_verification.commands),
+        onPassOver: () => { handedOff = true; },
+        onEscalateBlocker: (payload) => { escalation = payload; },
+      }),
+      workspaceCwd, fileState: newFileState(), signal, ...providerOptions('coder', coderRole), maxSteps: 14,
+      shouldStopAfterToolBatch: () => handedOff || escalation !== null,
+      onBeforeFileMutate,
+      onToolOutput: ({ output }) => eventBus.emit({ type: 'node_status', role: coderRole, status: 'active', outputText: output }),
+      onLog: (l) => eventBus.emit({ type: 'node_status', role: coderRole, status: 'active', logLine: l }),
+    });
+    if (result.aborted) return 'aborted';
+    state = saveRunState(runDir, { ...state, integration_verification: { ...state.integration_verification, repair_pending: false } });
+    const esc = escalation as EscalateBlockerPayload | null;
+    const phase = state.phases.at(-1);
+    if (esc && phase) return handleEscalation({ ...esc,
+      reason: esc.reason, affectedContracts: esc.affected_contracts, suggestedChange: esc.suggested_change,
+      phase, recentDefects: repair.defects, deterministicFailures: repair.deterministicFailures,
+    });
+    return 'repaired';
+  }
+
+  async function handleEscalation(escParams: EscalationInput, resuming = false): Promise<'replanned' | 'blocked' | 'aborted'> {
     const blockerSignature = hashErrorSignature(escParams.reason + '\n' +
       (escParams.deterministicFailures ?? []).map((f) => `${f.command}\n${f.output}`).join('\n'));
     const signatures = state.blockerSignatures ?? [];
-    if (signatures.at(-1) === blockerSignature || state.circuit_breaker.tripped) {
+    if ((!resuming && signatures.at(-1) === blockerSignature) || state.circuit_breaker.tripped) {
       blockForOwner(`Repeated blocker: ${escParams.reason}`);
       return 'blocked';
     }
-    state = saveRunState(runDir, { ...state, blockerSignatures: [...signatures, blockerSignature] });
+    if (!resuming) state = saveRunState(runDir, { ...state, blockerSignatures: [...signatures, blockerSignature] });
     if (state.mode === 'plan') {
       state = emitTransition('BLOCKED_NEEDS_USER');
       eventBus.emit({
@@ -2918,6 +2954,10 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       return 'blocked';
     }
 
+    if (!resuming) {
+      const { phase, ...handoff } = escParams;
+      writeJsonArtifact(workspaceCwd, runDir, 'pending_escalation', { ...handoff, phaseId: phase.phase_id });
+    }
     emitTransition('ESCALATED_TO_ORCHESTRATOR');
     activeAgentRole = 'orchestrator';
     eventBus.emit({
@@ -2977,9 +3017,9 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       userPrompt: environmentHeader + '\n' + escPrompt,
       registry: orchReg,
       workspaceCwd,
-      fileState,
+      fileState: newFileState(),
       signal,
-      llmRunner,
+      ...providerOptions('orchestrator', rootRole),
       maxSteps: 10,
       shouldStopAfterToolBatch: () => revisedPlan !== null || submittedDecision !== null,
       onLog: (l) =>
@@ -2989,16 +3029,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
           status: 'escalated',
           logLine: l,
         }),
-      onUsage: (d) =>
-        eventBus.emit({
-          type: 'node_status',
-          role: 'orchestrator',
-          status: 'escalated',
-          tokensDelta: d.tokens,
-          costDeltaUsd: d.costUsd,
-        }),
     });
-    recordUsage('orchestrator', 'orchestrator', escSession.usage);
     if (escSession.aborted) return 'aborted';
     const decision = submittedDecision ?? (() => {
       const parsed = extractJsonFromText(escSession.finalText);
@@ -3018,25 +3049,32 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     }
     if (decision?.nextAction === 'replan') revisedPlan = decision.plan;
 
+    let invalidReplanDetail = '';
     if (!revisedPlan) {
       const parsed = extractJsonFromText(escSession.finalText);
       if (parsed.ok) {
-        const checked = validateOrchestratorPlanPayload(parsed.value, { allowUnlockedPaths, workspaceRoot: workspaceCwd });
+        const envelope = parsed.value as { nextAction?: string; plan?: unknown } | null;
+        const checked = validateOrchestratorPlanPayload(envelope?.nextAction === 'replan' ? envelope.plan : parsed.value,
+          { allowUnlockedPaths, workspaceRoot: workspaceCwd });
         if (checked.ok) revisedPlan = checked.value;
+        else invalidReplanDetail = checked.errors.join('; ');
       }
     }
 
     if (!revisedPlan) {
-      state = emitTransition('BLOCKED_NEEDS_USER');
-      eventBus.emit({
-        type: 'run_finished',
-        fsmState: 'BLOCKED_NEEDS_USER',
-        summary: `Orchestrator could not produce a valid revised plan: ${escParams.reason}`,
-      });
+      blockForOwner(`Orchestrator could not produce a valid revised plan: ${[escParams.reason, invalidReplanDetail].filter(Boolean).join(' — ')}`);
       return 'blocked';
     }
 
-    const chosenRevisedPlan: OrchestratorPlanPayload = normalizePlan(revisedPlan);
+    const revisedIds = new Set(revisedPlan.phases.map((p) => p.phase_id));
+    const retainedVerified = state.phases.filter((p) => p.status === 'verified' && !revisedIds.has(p.phase_id));
+    const chosenRevisedPlan = normalizePlan({ ...revisedPlan, phases: [...retainedVerified, ...revisedPlan.phases] });
+    const rebuiltPhases = buildPhasesFromPlan(chosenRevisedPlan, state.mode, state.phases);
+    const graphErrors = phaseDependencyErrors(rebuiltPhases);
+    if (graphErrors.length) {
+      blockForOwner(`Invalid effective replan: ${graphErrors.join(' ')}`);
+      return 'blocked';
+    }
     freezeContractHashes(workspaceCwd, runDir, chosenRevisedPlan.locked_contract_paths);
 
     // Unlock affected contracts and record deviation in DECISIONS.md
@@ -3053,8 +3091,8 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
     appendDecisionLog(runDir, deviation);
 
     treeDigest = generateWorkspaceTreeDigest(workspaceCwd, runDir).digest;
-    const rebuiltPhases = buildPhasesFromPlan(chosenRevisedPlan, state.mode, state.phases);
     warmCoderSessions.clear();
+    warmCoderFiles.clear();
     for (const ph of rebuiltPhases) {
       if (ph.status !== 'verified') {
         clearCoderSessionMessages(runDir, ph.phase_id);
@@ -3066,6 +3104,7 @@ async function executeEngineLoop(ctx: InternalLoopParams): Promise<AgentRunState
       (chosenRevisedPlan.sizing_tier === 'large' || chosenRevisedPlan.integration_checks.length > 0);
 
     latestPlanPayload = chosenRevisedPlan;
+    writeJsonArtifact(workspaceCwd, runDir, `plan_v${state.plan.version + 1}`, chosenRevisedPlan);
     state = saveRunState(runDir, {
       ...state,
       sizing_tier: chosenRevisedPlan.sizing_tier,
@@ -3206,8 +3245,13 @@ export function buildFinalRunReport(state: AgentRunState, changedFiles: string[]
   if (state.circuit_breaker.tripped && state.circuit_breaker.trip_reason) {
     lines.push('', `**Circuit Breaker:** ${state.circuit_breaker.trip_reason}`);
   }
-  if (state.userQuestion && state.fsm_state === 'BLOCKED_NEEDS_USER') {
-    lines.push('', `**Input needed:** ${state.userQuestion}`);
+  if (state.fsm_state === 'FAILED' && state.failure_detail) lines.push('', `**Failure:** ${state.failure_detail}`);
+  if (state.fsm_state === 'BLOCKED_NEEDS_USER') {
+    if (state.userQuestion) lines.push('', `**Input needed:** ${state.userQuestion}`);
+    if (state.missingInputs?.length) lines.push('', ...state.missingInputs.map((input) => `- ${input}`));
+    if (state.missingInputs?.some((input) => input.startsWith(BUDGET_INPUT_PREFIX))) {
+      lines.push('', `To authorize higher ceilings on this run: \`/${state.mode} resume ${state.run_id} [--max-calls N] [--max-tokens N]\`.`);
+    }
   }
   if (state.telemetry.health) {
     const h = state.telemetry.health;

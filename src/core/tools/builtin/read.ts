@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { formatFileSize } from '../../files.js';
 import { readImageFromPath, readPdfFromPath } from '../../media.js';
 import { quotePosixShell } from '../../sshTransport.js';
+import { hashReadOutput, type FileReadEvidence } from '../fileState.js';
 import { resolveToolPath, toDisplayRelPath } from '../paths.js';
 import type { ToolDefinition } from '../types.js';
 
@@ -194,19 +196,8 @@ export const readTool: ToolDefinition = {
       };
     }
 
-    if (ctx.fileState.isUnchangedRead(absPath, stat.mtimeMs, offset, limit)) {
-      const rangeStr =
-        offset !== undefined || limit !== undefined
-          ? ` (lines ${offset ?? 1}-${(offset ?? 1) + (limit ?? DEFAULT_READ_LIMIT) - 1})`
-          : '';
-      return {
-        output: `[File unchanged since last read: ${relPath}${rangeStr}]`,
-        activityTitle: `${relPath} (unchanged)`,
-        skipOutputTruncation: true,
-      };
-    }
-
-    const rawText = fs.readFileSync(absPath, 'utf8');
+    const rawBytes = fs.readFileSync(absPath);
+    const rawText = rawBytes.toString('utf8');
     const allLines = rawText.split(/\r?\n/);
     const startIdx = (offset ?? 1) - 1;
     const maxLines = limit ?? DEFAULT_READ_LIMIT;
@@ -219,19 +210,22 @@ export const readTool: ToolDefinition = {
       };
     }
 
+    const endIdx = Math.min(startIdx + maxLines, allLines.length);
     const formatted: string[] = [];
     let totalChars = 0;
     let lastShownLine = startIdx;
-    let truncatedByBytes = false;
+    let lineTruncated = false;
+    let truncatedByChars = false;
 
-    for (let i = startIdx; i < allLines.length && formatted.length < maxLines; i++) {
+    for (let i = startIdx; i < endIdx; i++) {
       let line = allLines[i];
       if (line.length > MAX_LINE_CHARS) {
+        lineTruncated = true;
         line = line.slice(0, MAX_LINE_CHARS) + '… [line truncated]';
       }
       const rendered = `${i + 1}: ${line}`;
       if (totalChars + rendered.length + 1 > MAX_OUTPUT_CHARS && formatted.length > 0) {
-        truncatedByBytes = true;
+        truncatedByChars = true;
         break;
       }
       formatted.push(rendered);
@@ -252,18 +246,37 @@ export const readTool: ToolDefinition = {
 
     const footer =
       lastShownLine < allLines.length
-        ? `\n[Showing lines ${startIdx + 1}-${lastShownLine} of ${allLines.length}${truncatedByBytes ? ' (50 KiB cap)' : ''}; call read with offset=${lastShownLine + 1} for more]`
+        ? `\n[Showing lines ${startIdx + 1}-${lastShownLine} of ${allLines.length}${truncatedByChars ? ' (50 KiB cap)' : ''}; call read with offset=${lastShownLine + 1} for more]`
         : '';
 
     const nestedInstructions = ctx.onFileReadDiscoverInstructions?.(absPath);
     const instrSuffix = nestedInstructions ? `\n\n${nestedInstructions}` : '';
+    const output = `${formatted.join('\n')}${footer}${instrSuffix}`;
+    let readEvidence: FileReadEvidence | undefined;
+    if (!lineTruncated && lastShownLine === endIdx && formatted.length > 0) {
+      const range = {
+        absPath,
+        version: createHash('sha256').update(rawBytes).digest('hex'),
+        startLine: startIdx + 1,
+        endLine: endIdx,
+      };
+      if (!nestedInstructions && ctx.hasReadEvidence?.(range)) {
+        return {
+          output: `[File unchanged since last read: ${relPath} (lines ${range.startLine}-${range.endLine})]`,
+          activityTitle: `${relPath} (unchanged)`,
+          skipOutputTruncation: true,
+        };
+      }
+      readEvidence = { ...range, outputHash: hashReadOutput(output) };
+    }
 
     return {
-      output: `${formatted.join('\n')}${footer}${instrSuffix}`,
+      output,
       activityTitle: isPartial
         ? `${relPath} (lines ${startIdx + 1}-${lastShownLine})`
         : `${relPath} (${allLines.length} lines)`,
       skipOutputTruncation: true,
+      ...(readEvidence ? { readEvidence } : {}),
     };
   },
 };

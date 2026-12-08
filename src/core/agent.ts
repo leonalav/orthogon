@@ -24,6 +24,7 @@ import {
   type StreamChatResult,
 } from './llm.js';
 import type { MediaAttachment } from './media.js';
+import { indexPdfAttachments, isPdfAttachment, openPdfAttachmentScope } from './pdfAttachments.js';
 import type { LspManager } from './lsp.js';
 import { loadMemoryIndex } from './memory.js';
 import type { SandboxMode } from './sandbox.js';
@@ -37,7 +38,7 @@ import {
   recordUserApproval,
 } from './permissions.js';
 import type { ChatEntry } from './sessions.js';
-import type { FileStateCache } from './tools/fileState.js';
+import { buildConversationReadEvidence, type FileReadEvidence, type FileStateCache } from './tools/fileState.js';
 import { parseMultiFilePatch } from './tools/builtin/patch.js';
 import { repairAndValidateToolCall } from './tools/inputRepair.js';
 import { finalizeToolOutput } from './tools/output.js';
@@ -463,11 +464,11 @@ export async function runAgentTurn(
     sessionId,
     priorEntries,
     userPrompt,
-    attachments,
+    attachments: submittedAttachments,
     skillLoaded,
     enabledSkills,
     readFiles,
-    registry,
+    registry: baseRegistry,
     fileState,
     permissionConfig,
     permissionSessionState,
@@ -491,6 +492,11 @@ export async function runAgentTurn(
     drainSteeringMessages,
   } = params;
 
+  const pdfIds = await indexPdfAttachments(submittedAttachments);
+  const priorPdfIds = priorEntries.flatMap(entry => (entry.attachments ?? []).filter(isPdfAttachment).map(item => item.id));
+  const pdfScope = openPdfAttachmentScope([...pdfIds, ...priorPdfIds.slice(-16)]);
+  const registry = baseRegistry.withAdditionalTools(pdfScope.tools);
+  const attachments = submittedAttachments?.filter(item => !isPdfAttachment(item));
   const llmRunner = params.llmRunner ?? streamChatCompletion;
   const classifierRunner =
     params.classifierRunner ??
@@ -509,7 +515,7 @@ export async function runAgentTurn(
   const memoryState = workspace.ssh ? { indexContent: '', files: [] } : loadMemoryIndex(workspace.cwd);
   const deferredTools = registry.listDeferredSummary();
 
-  const systemPrompt = buildAgentSystemPrompt({
+  const systemPrompt = [buildAgentSystemPrompt({
     workspace,
     mode,
     readFiles,
@@ -518,7 +524,7 @@ export async function runAgentTurn(
     instructions: discoveredInstructions,
     memoryIndex: memoryState.indexContent,
     deferredTools,
-  });
+  }), pdfScope.instructions].filter(Boolean).join('\n\n');
   const effectiveContextWindow = contextWindow ?? 128_000;
   const historyMsgs = reconstructHistoryMessages(priorEntries, {
     compactionSummary,
@@ -757,6 +763,7 @@ export async function runAgentTurn(
         try {
           stepStreamText = '';
           lastStepStreamText = '';
+          toolCtx.hasReadEvidence = buildConversationReadEvidence(workingMessages);
           result = await llmRunner({
             provider,
             modelId,
@@ -973,6 +980,7 @@ export async function runAgentTurn(
       content: string,
       isError: boolean,
       toolAttachments?: MediaAttachment[],
+      readEvidence?: FileReadEvidence,
     ) => {
       const msg: Extract<LlmMessage, { role: 'tool' }> = {
         role: 'tool',
@@ -981,6 +989,7 @@ export async function runAgentTurn(
         content,
         ...(isError ? { isError: true } : {}),
         ...(toolAttachments && toolAttachments.length > 0 ? { attachments: toolAttachments } : {}),
+        ...(!isError && readEvidence ? { readEvidence } : {}),
       };
       resultsByCallId.set(call.id, msg);
       recentClassifierContext.push({
@@ -1248,7 +1257,8 @@ export async function runAgentTurn(
         ) {
           onToolMutated?.(tool.name);
         }
-        recordToolOutcome(call, finalOut.content, Boolean(execRes.isError), execRes.attachments);
+        recordToolOutcome(call, finalOut.content, Boolean(execRes.isError), execRes.attachments,
+          tool.name === 'read' && finalOut.content === execRes.output ? execRes.readEvidence : undefined);
       } catch (err) {
         const durMs = Date.now() - execStart;
         const errText = `Tool "${tool.name}" failed: ${err instanceof Error ? err.message : String(err)}`;

@@ -1,5 +1,77 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import type { LlmMessage } from '../llm.js';
+import { TOOL_NAME_ALIASES } from './inputRepair.js';
 import { normalizePathForCompare } from './paths.js';
+
+export interface FileReadRange {
+  readonly absPath: string;
+  /** SHA-256 of the full file bytes, even for a sliced read. */
+  readonly version: string;
+  /** 1-based, inclusive bounds. */
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/** Internal metadata for a result that, if delivered intact, proves a range was read. */
+export interface FileReadEvidence extends FileReadRange {
+  readonly outputHash: string;
+}
+
+export type ReadEvidenceLookup = (range: FileReadRange) => boolean;
+
+export function hashReadOutput(output: string): string {
+  return createHash('sha256').update(output, 'utf16le').digest('hex');
+}
+
+/**
+ * Index only successful, intact read results in the transcript sent to the model.
+ * A checkpoint or compactor may copy metadata while changing the body; verify
+ * the body rather than treating that metadata, a tool call or a summary as proof.
+ */
+export function buildConversationReadEvidence(
+  messages: readonly (LlmMessage & { readEvidence?: FileReadEvidence })[],
+): ReadEvidenceLookup {
+  const rangesByPath = new Map<string, FileReadRange[]>();
+  const pendingCalls = new Map<string, string>();
+
+  for (const message of messages) {
+    if (message.role !== 'tool') {
+      pendingCalls.clear();
+      if (message.role === 'assistant' && Array.isArray(message.toolCalls)) {
+        for (const call of message.toolCalls) {
+          if (typeof call?.id === 'string' && typeof call.name === 'string') {
+            pendingCalls.set(call.id, call.name);
+          }
+        }
+      }
+      continue;
+    }
+
+    const toolName = pendingCalls.get(message.toolCallId);
+    pendingCalls.delete(message.toolCallId);
+    const evidence = message.readEvidence;
+    if (
+      !toolName || toolName !== message.toolName ||
+      (toolName !== 'read' && TOOL_NAME_ALIASES[toolName.toLowerCase()] !== 'read') ||
+      message.isError || !evidence || typeof evidence.absPath !== 'string' || typeof evidence.version !== 'string' ||
+      !Number.isSafeInteger(evidence.startLine) || evidence.startLine < 1 ||
+      !Number.isSafeInteger(evidence.endLine) || evidence.endLine < evidence.startLine ||
+      typeof message.content !== 'string' || hashReadOutput(message.content) !== evidence.outputHash
+    ) {
+      continue;
+    }
+
+    const key = normalizePathForCompare(evidence.absPath);
+    const ranges = rangesByPath.get(key);
+    if (ranges) ranges.push(evidence);
+    else rangesByPath.set(key, [evidence]);
+  }
+
+  return (range) => rangesByPath.get(normalizePathForCompare(range.absPath))?.some((seen) =>
+    seen.version === range.version && seen.startLine <= range.startLine && seen.endLine >= range.endLine,
+  ) ?? false;
+}
 
 export interface FileStateEntry {
   absPath: string;
@@ -14,7 +86,7 @@ export interface FileStateEntry {
 
 const DEFAULT_MAX_ENTRIES = 100;
 
-/** Per-session LRU cache tracking read/write file snapshots for read-before-edit and read dedup. */
+/** LRU cache of disk snapshots for read-before-edit, not proof of tool-result delivery. */
 export class FileStateCache {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, FileStateEntry>();
@@ -90,6 +162,7 @@ export class FileStateCache {
     });
   }
 
+  /** Snapshot-only match; not suitable for omitting a result in a model conversation. */
   isUnchangedRead(
     absPath: string,
     mtimeMs: number,

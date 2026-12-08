@@ -1,12 +1,22 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { fetchProviderModels, normalizeOpenAIBaseUrl } from '../../core/models.js';
 import { BUILTIN_PROVIDERS, detectEnvApiKey, getProviderEmblem, getProviderPreset, makeCustomProviderId, makeCustomProviderName, } from '../../core/providers.js';
 import { HeaderBar } from '../components/HeaderBar.js';
 import { Spinner } from '../components/Spinner.js';
 import { applyTextKey, EMPTY_TEXT_STATE } from '../components/textEdit.js';
+import { useTerminalPaste } from '../terminalInput.js';
 import { THEME } from '../theme.js';
+function insertPastedSingleLine(state, pasted) {
+    const text = pasted.replace(/[\r\n]+/g, '').trim();
+    if (!text)
+        return state;
+    return {
+        value: state.value.slice(0, state.cursor) + text + state.value.slice(state.cursor),
+        cursor: state.cursor + text.length,
+    };
+}
 function renderEditableField(edit, maxWidth, options = {}) {
     const { masked = false, placeholder = '' } = options;
     const displayRaw = masked ? '•'.repeat(edit.value.length) : edit.value;
@@ -207,6 +217,18 @@ export const ConfigureScreen = ({ config, termCols, termRows, onSaveProvider, on
             ...(Object.keys(modelMetadata).length > 0 ? { modelMetadata } : {}),
         });
     };
+    const handlePaste = useCallback((text) => {
+        if (step === 'url') {
+            setFormError(null);
+            setUrlEdit((prev) => insertPastedSingleLine(prev, text));
+            return;
+        }
+        if (step === 'apikey') {
+            setFormError(null);
+            setKeyEdit((prev) => insertPastedSingleLine(prev, text));
+        }
+    }, [step]);
+    useTerminalPaste(handlePaste, step === 'url' || step === 'apikey');
     useInput((input, key) => {
         if (step === 'provider') {
             if (key.escape) {

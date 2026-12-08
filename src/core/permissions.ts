@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { ConfiguredProvider, PermissionConfig, PermissionTier } from './config.js';
 import { streamChatCompletion } from './llm.js';
+import { isPdfAttachmentTool } from './pdfAttachments.js';
 import {
   isGitInternalPath,
   isPathInsideWorkspace,
@@ -478,6 +479,11 @@ export async function evaluatePermission(params: {
         reason: `Allowed by rule "${allowRule}".`,
       };
     }
+  }
+
+  // The attachment tools can only read PDFs the user added to this chat or run.
+  if (readOnly && isPdfAttachmentTool(tool)) {
+    return { behavior: 'allow', source: 'tier', reason: 'Reading a user-attached PDF.' };
   }
 
   // Step 5: Tier policy

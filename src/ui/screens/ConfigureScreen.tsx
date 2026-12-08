@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import type {
   ConfiguredProvider,
@@ -18,6 +18,7 @@ import {
 import { HeaderBar } from '../components/HeaderBar.js';
 import { Spinner } from '../components/Spinner.js';
 import { applyTextKey, EMPTY_TEXT_STATE, type TextEditState } from '../components/textEdit.js';
+import { useTerminalPaste } from '../terminalInput.js';
 import { THEME } from '../theme.js';
 
 export interface ConfigureScreenProps {
@@ -44,6 +45,15 @@ interface ProviderChoice {
   baseUrl: string;
   isNewCustom: boolean;
   existing?: ConfiguredProvider;
+}
+
+function insertPastedSingleLine(state: TextEditState, pasted: string): TextEditState {
+  const text = pasted.replace(/[\r\n]+/g, '').trim();
+  if (!text) return state;
+  return {
+    value: state.value.slice(0, state.cursor) + text + state.value.slice(state.cursor),
+    cursor: state.cursor + text.length,
+  };
 }
 
 function renderEditableField(
@@ -303,6 +313,19 @@ export const ConfigureScreen: React.FC<ConfigureScreenProps> = ({
       ...(Object.keys(modelMetadata).length > 0 ? { modelMetadata } : {}),
     });
   };
+
+  const handlePaste = useCallback((text: string) => {
+    if (step === 'url') {
+      setFormError(null);
+      setUrlEdit((prev) => insertPastedSingleLine(prev, text));
+      return;
+    }
+    if (step === 'apikey') {
+      setFormError(null);
+      setKeyEdit((prev) => insertPastedSingleLine(prev, text));
+    }
+  }, [step]);
+  useTerminalPaste(handlePaste, step === 'url' || step === 'apikey');
 
   useInput(
     (input, key) => {

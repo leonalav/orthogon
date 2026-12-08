@@ -5,11 +5,15 @@ import type { EffortLevel } from '../effort.js';
 import {
   type LlmMessage,
   type LlmToolCall,
+  type ProviderAttemptBudget,
+  ProviderBudgetExceededError,
   ProviderStreamError,
+  runInjectedProviderAttempt,
   streamChatCompletion,
 } from '../llm.js';
+import type { MediaAttachment } from '../media.js';
 import { resolveModelPricing } from '../pricing.js';
-import { FileStateCache } from '../tools/fileState.js';
+import { buildConversationReadEvidence, FileStateCache } from '../tools/fileState.js';
 import { repairAndValidateToolCall } from '../tools/inputRepair.js';
 import { finalizeToolOutput } from '../tools/output.js';
 import { ToolRegistry } from '../tools/registry.js';
@@ -75,6 +79,7 @@ export class RoleExecutionError extends Error {
 }
 
 export function isRetryableRoleError(err: unknown): boolean {
+  if (err instanceof ProviderBudgetExceededError) return false;
   if (err instanceof ProviderStreamError && err.retryable) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return /upstream_error|overloaded_error|rate[_\s-]*limit|too many requests|server_error|internal_error|service_unavailable|temporarily unavailable|try again|timed?\s*out|econnreset|etimedout|fetch failed|socket|terminated|bad gateway|gateway timeout|finish_reason=error|finishReason=ERROR|\b(429|500|502|503|504|529)\b/i.test(
@@ -120,6 +125,7 @@ export async function runDeterministicChecks(
   workspaceCwd: string,
   signal: AbortSignal,
   timeoutMs = 300_000,
+  exact?: { executable: string; args: readonly string[]; env?: NodeJS.ProcessEnv },
 ): Promise<DeterministicCommandOutput[]> {
   const results: DeterministicCommandOutput[] = [];
 
@@ -147,8 +153,9 @@ export async function runDeterministicChecks(
           ? ['-NoProfile', '-NonInteractive', '-Command', command]
           : ['-c', command];
 
-      const child = spawn(shellExe, shellArgs, {
+      const child = spawn(exact?.executable ?? shellExe, exact ? [...exact.args] : shellArgs, {
         cwd: workspaceCwd,
+        env: exact?.env,
         detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -245,9 +252,9 @@ export function createVerifierRegistry(): ToolRegistry {
     .register(lspTool);
 }
 
-/** Plan Reviewer: zero file-edit/shell tools (pure fresh-context reasoning). */
+/** Plan Reviewer: targeted inspection only. No shell, writes or extra discovery agents. */
 export function createPlanReviewerRegistry(): ToolRegistry {
-  return new ToolRegistry();
+  return new ToolRegistry().register(readTool);
 }
 
 /** Orchestrator / Planner: read-only spot-check + delegation + submit_plan (NO write tools). */
@@ -390,11 +397,20 @@ export function createOrchestratorRegistry(handlers: {
 export function createCoderRegistry(handlers: {
   onPassOver: (payload: CoderPassOverPayload) => void;
   onEscalateBlocker: (payload: EscalateBlockerPayload) => void;
+  authoritativeChecks?: readonly string[];
 }): ToolRegistry {
+  const authoritative = new Set(handlers.authoritativeChecks?.map((command) => command.trim()));
+  const coderShell: ToolDefinition = authoritative.size === 0 ? shellTool : {
+    ...shellTool,
+    description: shellTool.description + ' Use for focused diagnostics only. Configured authoritative checks run after pass_over.',
+    validateInput: (input, ctx) => authoritative.has(String(input.command ?? '').trim())
+      ? 'The harness owns this exact check and runs it after pass_over. Use a different focused diagnostic or hand off the change.'
+      : shellTool.validateInput?.(input, ctx) ?? null,
+  };
   const passOverTool: ToolDefinition = {
     name: 'pass_over',
     description:
-      'Hand off completed phase to the independent Verifier after all deterministic checks pass.',
+      'Hand off completed edits to the harness, which runs the authoritative deterministic checks before independent verification.',
     activityKind: 'thinking',
     isReadOnly: () => false,
     inputSchema: {
@@ -474,7 +490,7 @@ export function createCoderRegistry(handlers: {
     .register(globTool)
     .register(grepTool)
     .register(lspTool)
-    .register(shellTool)
+    .register(coderShell)
     .register(taskOutputTool)
     .register(taskStopTool)
     .register(passOverTool)
@@ -673,6 +689,8 @@ export interface RunRoleSessionParams {
   effort: EffortLevel;
   systemPrompt: string;
   userPrompt: string;
+  pdfScope?: { instructions: string; tools: ToolDefinition[] };
+  promptImages?: MediaAttachment[];
   /**
    * Optional mutable conversation array for warm KV-cache reuse (Coder/Executor ONLY).
    * Fresh-context roles (`plan_reviewer`, `verifier`, `explorer`, `researcher`) omit this.
@@ -683,6 +701,8 @@ export interface RunRoleSessionParams {
   fileState: FileStateCache;
   signal: AbortSignal;
   llmRunner?: LlmRunner;
+  attemptBudget?: ProviderAttemptBudget;
+  pleInference?: boolean;
   maxSteps?: number;
   idleTimeoutMs?: number;
   suppressRawTextStream?: boolean;
@@ -711,7 +731,7 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
     systemPrompt,
     userPrompt,
     warmMessages,
-    registry,
+    registry: baseRegistry,
     workspaceCwd,
     fileState,
     signal,
@@ -726,8 +746,13 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
     onLog,
     onUsage,
   } = params;
+  const registry = baseRegistry.withAdditionalTools(params.pdfScope?.tools ?? []);
 
   const llmRunner = params.llmRunner ?? streamChatCompletion;
+  // The built-in runner owns each fetch admission, including its internal resends.
+  const runAttempt: LlmRunner = llmRunner === streamChatCompletion
+    ? llmRunner
+    : (request) => runInjectedProviderAttempt(llmRunner, request);
   const turnCap = Math.min(maxSteps, ROLE_TURN_CAPS[params.role] ?? maxSteps);
   const contextWindow = config.modelOverrides?.[binding.modelRef.key]?.contextWindow ??
     config.modelOverrides?.[binding.modelRef.modelId]?.contextWindow ??
@@ -741,11 +766,18 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
 
   // Warm sessions append userPrompt to existing history (preserving system prefix & KV cache);
   // fresh sessions ALWAYS start with an isolated [system, user] array.
-  const messages: LlmMessage[] = warmMessages ?? [{ role: 'system', content: systemPrompt }];
+  const pdfInstructions = params.pdfScope?.instructions;
+  const prefix = pdfInstructions ? systemPrompt + '\n\n' + pdfInstructions : systemPrompt;
+  const messages: LlmMessage[] = warmMessages ?? [{ role: 'system', content: prefix }];
   if (messages.length === 0) {
-    messages.push({ role: 'system', content: systemPrompt });
+    messages.push({ role: 'system', content: prefix });
+  } else if (warmMessages && pdfInstructions && !messages.some(message => message.role === 'system' && message.content.includes(pdfInstructions))) {
+    messages.push({ role: 'system', content: pdfInstructions });
   }
-  messages.push({ role: 'user', content: userPrompt });
+  if (userPrompt.trim() || params.promptImages?.length) {
+    messages.push({ role: 'user', content: userPrompt,
+      ...(params.promptImages?.length ? { attachments: params.promptImages } : {}) });
+  }
 
   const usageAcc: RoleSessionUsage = {
     calls: 0,
@@ -781,6 +813,7 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
     messages.splice(0, messages.length, ...compacted);
     if (turnCap >= 2 && step === turnCap - 2) messages.push({ role: 'system', content:
       `Harness notice: ${turnCap - step} turns remain. Finalize your handoff now, or emit a structured escalation identifying the missing input. Finish any edits and verification before the turn cap.` });
+    toolCtx.hasReadEvidence = buildConversationReadEvidence(messages);
 
     const toolDefs = registry.listAll().map((t) => ({
       name: t.name,
@@ -829,13 +862,15 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
       resetIdleTimer();
 
       try {
-        res = await llmRunner({
+        res = await runAttempt({
           provider: binding.provider,
           modelId: binding.modelRef.modelId,
           messages,
           effort,
           tools: toolDefs,
           signal: attemptController.signal,
+          ...(params.attemptBudget ? { attemptBudget: params.attemptBudget } : {}),
+          ...(params.pleInference ? { pleInference: true } : {}),
           ...(!params.llmRunner
             ? { maxRetries: 4, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000 }
             : {}),
@@ -871,6 +906,7 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
         });
         break;
       } catch (err) {
+        if (err instanceof ProviderBudgetExceededError) throw err;
         if (signal.aborted) {
           aborted = true;
           break;
@@ -1050,8 +1086,11 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
           toolName: tool.name,
           content: finalized.content,
           ...(raw.isError ? { isError: true } : {}),
+          ...(tool === readTool && !raw.isError && raw.readEvidence && finalized.content === raw.output
+            ? { readEvidence: raw.readEvidence } : {}),
         });
       } catch (err) {
+        if (err instanceof ProviderBudgetExceededError) throw err;
         const errMsg = err instanceof Error ? err.message : String(err);
         const formalName = formatFormalToolName(tool.name);
         onLog?.(`✕ ${formalName} failed: ${normalizeInline(errMsg)}`);
@@ -1068,7 +1107,11 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
 
     for (const batch of batches) {
       if (batch.concurrent) {
-        await Promise.all(batch.items.map(execItem));
+        // Parallel delegated roles may still be settling admitted attempts when a sibling is denied.
+        const outcomes = await Promise.allSettled(batch.items.map(execItem));
+        const failure = outcomes.find((outcome) => outcome.status === 'rejected' && outcome.reason instanceof ProviderBudgetExceededError)
+          ?? outcomes.find((outcome) => outcome.status === 'rejected');
+        if (failure?.status === 'rejected') throw failure.reason;
       } else {
         for (const item of batch.items) {
           await execItem(item);
@@ -1118,15 +1161,19 @@ export async function runStructuredJsonRole<T>(params: {
   effort: EffortLevel;
   systemPrompt: string;
   userPrompt: string;
+  pdfScope?: RunRoleSessionParams['pdfScope'];
+  promptImages?: MediaAttachment[];
   registry: ToolRegistry;
   workspaceCwd: string;
   fileState: FileStateCache;
   signal: AbortSignal;
   validator: (raw: unknown) => ValidationResult<T>;
   llmRunner?: LlmRunner;
+  attemptBudget?: ProviderAttemptBudget;
   maxSteps?: number;
   idleTimeoutMs?: number;
   onLog?: (line: string) => void;
+  onMessagesUpdated?: (messages: LlmMessage[]) => void;
   onUsage?: (delta: { tokens: number; costUsd: number }) => void;
 }): Promise<{
   ok: true;
@@ -1146,16 +1193,20 @@ export async function runStructuredJsonRole<T>(params: {
     effort: params.effort,
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,
+    pdfScope: params.pdfScope,
+    promptImages: params.promptImages,
     registry: params.registry,
     workspaceCwd: params.workspaceCwd,
     fileState: params.fileState,
     signal: params.signal,
     llmRunner: params.llmRunner,
+    attemptBudget: params.attemptBudget,
     // Reserve the last role-budget turn for a structured handoff repair.
     maxSteps: Math.min(params.maxSteps ?? 12, Math.max(1, (ROLE_TURN_CAPS[params.role] ?? 13) - 1)),
     idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
     suppressRawTextStream: true,
     onLog: params.onLog,
+    onMessagesUpdated: params.onMessagesUpdated,
     onUsage: params.onUsage,
   });
 
@@ -1193,10 +1244,12 @@ export async function runStructuredJsonRole<T>(params: {
     fileState: params.fileState,
     signal: params.signal,
     llmRunner: params.llmRunner,
+    attemptBudget: params.attemptBudget,
     maxSteps: 1,
     idleTimeoutMs: params.idleTimeoutMs ?? 90_000,
     suppressRawTextStream: true,
     onLog: params.onLog,
+    onMessagesUpdated: params.onMessagesUpdated,
     onUsage: params.onUsage,
   });
 

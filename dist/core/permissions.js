@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { streamChatCompletion } from './llm.js';
+import { isPdfAttachmentTool } from './pdfAttachments.js';
 import { isGitInternalPath, isPathInsideWorkspace, isSensitivePath, resolveToolPath, toDisplayRelPath, } from './tools/paths.js';
 import { detectBlockedInteractiveCommand } from './tools/shellSafety.js';
 import { isToolReadOnly } from './tools/types.js';
@@ -343,6 +344,10 @@ export async function evaluatePermission(params) {
                 reason: `Allowed by rule "${allowRule}".`,
             };
         }
+    }
+    // The attachment tools can only read PDFs the user added to this chat or run.
+    if (readOnly && isPdfAttachmentTool(tool)) {
+        return { behavior: 'allow', source: 'tier', reason: 'Reading a user-attached PDF.' };
     }
     // Step 5: Tier policy
     if (config.tier === 'full-autonomy') {

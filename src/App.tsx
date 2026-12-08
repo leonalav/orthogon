@@ -65,7 +65,7 @@ import {
   OrchestratorEventBus,
   type TreeNodeRole,
 } from './core/orchestrator/events.js';
-import type { AgentRunState, RunMode } from './core/orchestrator/schema.js';
+import type { AgentRunState, RunBudgetOverride, RunMode } from './core/orchestrator/schema.js';
 import {
   buildOrchestratorConversationContext,
   classifyOrchestratorFollowUp,
@@ -84,7 +84,7 @@ import {
   saveRunState,
 } from './core/orchestrator/stateStore.js';
 import { computePhaseDiff } from './core/orchestrator/workspaceGuard.js';
-import { getEnabledInstalledSkills, getEnabledMcpServers } from './core/customize.js';
+import { getEnabledInstalledSkills, getEnabledMcpServers, splitCommandArgs } from './core/customize.js';
 import {
   type EffortLevel,
   getSupportedEfforts,
@@ -111,6 +111,7 @@ import {
   type MediaAttachment,
   toAttachmentSummary,
 } from './core/media.js';
+import { isPdfAttachment } from './core/pdfAttachments.js';
 import { getProjectMemoryDir, listMemoryFiles } from './core/memory.js';
 import {
   BackgroundProcessManager,
@@ -190,6 +191,8 @@ import { ReceptionScreen } from './ui/screens/ReceptionScreen.js';
 import { ResumeScreen } from './ui/screens/ResumeScreen.js';
 import { SessionScreen } from './ui/screens/SessionScreen.js';
 import { UsageScreen } from './ui/screens/UsageScreen.js';
+import { EngineerModeScreen, type EngineerView } from './ui/screens/EngineerModeScreen.js';
+import { isEngineerRunCommand, runEngineerEntry } from './core/engineer/entry.js';
 import { WorkspaceScreen } from './ui/screens/WorkspaceScreen.js';
 
 export type AppScreen =
@@ -204,7 +207,8 @@ export type AppScreen =
   | 'mode-config'
   | 'resume'
   | 'cost'
-  | 'usage';
+  | 'usage'
+  | 'engineer';
 
 export interface AppProps {
   workspace: WorkspaceInfo;
@@ -324,6 +328,8 @@ export const App: React.FC<AppProps> = ({
 
   const [workspace, setWorkspace] = useState<WorkspaceInfo>(initialWorkspace);
   const [screen, setScreen] = useState<AppScreen>(skipSplash ? 'fresh' : 'loading');
+  const [engineerView, setEngineerView] = useState<EngineerView>({ running: false });
+  const engineerAbort = useRef<AbortController | null>(null);
   const [returnScreen, setReturnScreen] = useState<'fresh' | 'session' | 'mode-config'>('fresh');
   const [config, setConfig] = useState<OrthogonalisConfig>(initialConfig);
   const [customizeRevision, setCustomizeRevision] = useState(0);
@@ -350,6 +356,7 @@ export const App: React.FC<AppProps> = ({
     pendingGoal?: string;
     pendingAutoApprove?: boolean;
     pendingResumeRunId?: string;
+    pendingAttachments?: MediaAttachment[];
   } | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTaskInfo[]>([]);
@@ -748,6 +755,7 @@ export const App: React.FC<AppProps> = ({
         pendingGoal?: string;
         pendingAutoApprove?: boolean;
         pendingResumeRunId?: string;
+        pendingAttachments?: MediaAttachment[];
       },
     ) => {
       clearNativeGraphics();
@@ -763,6 +771,7 @@ export const App: React.FC<AppProps> = ({
         pendingGoal: opts?.pendingGoal,
         pendingAutoApprove: opts?.pendingAutoApprove,
         pendingResumeRunId: opts?.pendingResumeRunId,
+        pendingAttachments: opts?.pendingAttachments,
       });
       setScreen('mode-config');
     },
@@ -778,9 +787,11 @@ export const App: React.FC<AppProps> = ({
         resolveFollowUpInput?: string;
         autoApprove?: boolean;
         resumeRunId?: string;
+        budgetOverride?: RunBudgetOverride;
         autoResume?: boolean;
         resumedFromFsmState?: string;
         resumedRole?: TreeNodeRole;
+        attachments?: MediaAttachment[];
       },
       configOverride?: OrthogonalisConfig,
     ) => {
@@ -802,6 +813,7 @@ export const App: React.FC<AppProps> = ({
           pendingGoal: opts.goal ?? opts.resolveFollowUpInput,
           pendingAutoApprove: opts.autoApprove,
           pendingResumeRunId: opts.resumeRunId,
+          pendingAttachments: opts.attachments,
         });
         return;
       }
@@ -888,6 +900,7 @@ export const App: React.FC<AppProps> = ({
         let effectiveResumeRunId = opts.resumeRunId;
         let effectiveAutoResume = opts.autoResume;
         let ownerReply: string | undefined;
+        const attachmentSummaries = opts.attachments?.map(toAttachmentSummary);
 
         if (opts.resolveFollowUpInput !== undefined) {
           const sessionRunId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
@@ -913,6 +926,10 @@ export const App: React.FC<AppProps> = ({
         }
 
         if (effectiveAutoResume && effectiveResumeRunId) {
+          if (attachmentSummaries?.length) {
+            appendEntries({ id: 'u-' + Date.now(), role: 'user', text: ownerReply ?? '',
+              turnKind: 'prompt', attachments: attachmentSummaries });
+          }
           const roleNote = opts.resumedRole ? ` on ${opts.resumedRole.toUpperCase()}` : '';
           appendEntries({
             id: `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -926,6 +943,7 @@ export const App: React.FC<AppProps> = ({
             text: `/${runMode} resume ${effectiveResumeRunId}`,
             createdAt: new Date().toISOString(),
             turnKind: 'command',
+            attachments: attachmentSummaries,
           };
           appendEntries(userEntry);
         } else {
@@ -936,6 +954,7 @@ export const App: React.FC<AppProps> = ({
             text: userPromptText,
             createdAt: new Date().toISOString(),
             turnKind: 'prompt',
+            attachments: attachmentSummaries,
           };
           freshUserEntryId = userEntry.id;
           appendEntries(userEntry);
@@ -998,6 +1017,8 @@ export const App: React.FC<AppProps> = ({
           ? await resumeAgentRun({
               runId: effectiveResumeRunId,
               userReply: ownerReply,
+              attachments: opts.attachments,
+              budgetOverride: opts.budgetOverride,
               config: activeCfg,
               workspaceCwd: workspace.cwd,
               effort: effectiveEffort,
@@ -1011,6 +1032,7 @@ export const App: React.FC<AppProps> = ({
               mode: runMode,
               userGoal: effectiveGoal ?? '',
               conversationContext: effectiveConversationContext,
+              attachments: opts.attachments,
               config: activeCfg,
               workspaceCwd: workspace.cwd,
               effort: effectiveEffort,
@@ -1226,6 +1248,7 @@ export const App: React.FC<AppProps> = ({
             goal: pending.pendingGoal,
             autoApprove: pending.pendingAutoApprove,
             resumeRunId: pending.pendingResumeRunId,
+            attachments: pending.pendingAttachments,
           },
           updated,
         );
@@ -2277,7 +2300,8 @@ export const App: React.FC<AppProps> = ({
 
   const handleSubmit = useCallback(
     (rawInput: string, attachments?: MediaAttachment[]) => {
-      const trimmed = rawInput.trim();
+      const hasPdf = Boolean(attachments?.some(isPdfAttachment));
+      const trimmed = rawInput.trim() || (hasPdf ? 'Review the attached PDF files.' : '');
       if ((!trimmed && (!attachments || attachments.length === 0)) || isStreaming || isStreamingRef.current) return;
 
       const userEntry: ChatEntry = {
@@ -2286,6 +2310,7 @@ export const App: React.FC<AppProps> = ({
         text: trimmed,
         createdAt: new Date().toISOString(),
         turnKind: trimmed.startsWith('/') ? 'command' : 'prompt',
+        attachments: attachments?.map(toAttachmentSummary),
       };
 
       if (trimmed.startsWith('/')) {
@@ -2613,6 +2638,37 @@ export const App: React.FC<AppProps> = ({
           return;
         }
 
+        if (cmd === 'engineer') {
+          const args = splitCommandArgs(trimmed.slice(cmdRaw.length + 1));
+          const respond = (text: string) => {
+            appendEntries(userEntry, { id: 's-' + Date.now(), role: 'system', text });
+          };
+          if (workspace.ssh) {
+            respond('Run /engineer in a terminal on the workspace host.');
+            return;
+          }
+          if (isEngineerRunCommand(args) && args.length) {
+            if (engineerAbort.current) return;
+            const abort = new AbortController();
+            engineerAbort.current = abort;
+            clearNativeGraphics();
+            setReturnScreen(screen === 'session' ? 'session' : 'fresh');
+            setScreen('engineer');
+            setEngineerView({ running: true });
+            void runEngineerEntry(args, { cwd: workspace.cwd, config, attachments, signal: abort.signal,
+              onChange: (runId, state) => setEngineerView({ running: true, runId, state }),
+            }).then(state => setEngineerView({ running: false, runId: state.runId, state }),
+              error => setEngineerView(previous => ({ ...previous, running: false,
+                error: error instanceof Error ? error.message : String(error) })))
+              .finally(() => { engineerAbort.current = null; });
+            return;
+          }
+          void import('./core/engineer/command.js')
+            .then(({ runEngineerCommand }) => runEngineerCommand(args, workspace.cwd, attachments))
+            .then(respond, error => respond(error instanceof Error ? error.message : String(error)));
+          return;
+        }
+
         if (cmd === 'plan' || cmd === 'orchestrator' || cmd === 'orch') {
           const targetMode: RunMode = cmd === 'plan' ? 'plan' : 'orchestrator';
           const parsed = parseModeCommandArgs(targetMode, arg);
@@ -2641,6 +2697,11 @@ export const App: React.FC<AppProps> = ({
             return;
           }
 
+          if (parsed.kind === 'invalid') {
+            appendEntries(userEntry, { id: `s-${Date.now()}`, role: 'system', text: parsed.message });
+            return;
+          }
+
           if (parsed.kind === 'resume') {
             const runs = workspace.ssh ? [] : listRunStates(workspace.cwd);
             const targetRunId = pickOrchestratorResumeRunId({
@@ -2657,7 +2718,7 @@ export const App: React.FC<AppProps> = ({
               });
               return;
             }
-            void launchModeEngineRun(targetMode, { resumeRunId: targetRunId });
+            void launchModeEngineRun(targetMode, { resumeRunId: targetRunId, budgetOverride: parsed.budgetOverride, attachments });
             return;
           }
 
@@ -2711,7 +2772,13 @@ export const App: React.FC<AppProps> = ({
               goal: parsed.goal,
               resolveFollowUpInput: parsed.goal,
               autoApprove: parsed.autoApprove,
+              attachments,
             });
+            return;
+          }
+
+          if (hasPdf) {
+            void launchModeEngineRun(targetMode, { goal: 'Review the attached PDF files.', attachments });
             return;
           }
 
@@ -2879,7 +2946,7 @@ export const App: React.FC<AppProps> = ({
         const runId = findLatestSessionOrchestratorRunId(sessionRef.current.entries);
         const blocked = runId ? loadRunState(getRunDir(workspace.cwd, runId)) : null;
         if (blocked?.fsm_state === 'BLOCKED_NEEDS_USER') {
-          void launchModeEngineRun(blocked.mode, { goal: trimmed, resolveFollowUpInput: trimmed });
+          void launchModeEngineRun(blocked.mode, { goal: trimmed, resolveFollowUpInput: trimmed, attachments });
           return;
         }
       }
@@ -2911,14 +2978,15 @@ export const App: React.FC<AppProps> = ({
         }
       }
 
-      if (mode === 'ORCHESTRATOR' && !inlineSkill && (!attachments || attachments.length === 0)) {
+      if (mode === 'ORCHESTRATOR' && (hasPdf || (!inlineSkill && !attachments?.length))) {
         if (workspace.ssh) {
-          void launchModeEngineRun('orchestrator', { goal: trimmed });
+          void launchModeEngineRun('orchestrator', { goal: trimmed, attachments });
           return;
         }
         void launchModeEngineRun('orchestrator', {
           goal: trimmed,
           resolveFollowUpInput: trimmed,
+          attachments,
         });
         return;
       }
@@ -3068,6 +3136,11 @@ export const App: React.FC<AppProps> = ({
         onCancel={() => setScreen(returnScreen)}
       />
     );
+  }
+
+  if (screen === 'engineer') {
+    return <EngineerModeScreen view={engineerView} onCancel={() => engineerAbort.current?.abort()}
+      onClose={() => setScreen(returnScreen)} />;
   }
 
   if (screen === 'usage') {

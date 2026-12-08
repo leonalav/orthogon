@@ -46,6 +46,8 @@ export interface CircuitBreakerEvaluationInput {
   diffSha256: string;
   errorSignatureSha256: string | null;
   totalTokensUsed?: number;
+  /** Execution failures have their own retry policy; provider limits are checked on dispatch. */
+  ignoreProviderBudget?: boolean;
 }
 
 export interface CircuitBreakerEvaluationResult {
@@ -65,7 +67,7 @@ export function evaluateCircuitBreaker(
 ): CircuitBreakerEvaluationResult {
   const { breaker, attemptHistory, diffSha256, errorSignatureSha256, totalTokensUsed } = input;
 
-  if (breaker.current_steps >= breaker.max_total_steps) {
+  if (!input.ignoreProviderBudget && breaker.current_steps >= breaker.max_total_steps) {
     return {
       tripped: true,
       reason: 'max_total_steps_exceeded',
@@ -82,6 +84,7 @@ export function evaluateCircuitBreaker(
   }
 
   if (
+    !input.ignoreProviderBudget &&
     typeof breaker.max_token_budget === 'number' &&
     breaker.max_token_budget > 0 &&
     typeof totalTokensUsed === 'number' &&

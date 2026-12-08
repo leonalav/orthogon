@@ -92,6 +92,13 @@ export type OrchestratorEvent =
       verifierTier?: VerifierTier | 'auto';
     }
   | {
+      type: 'deterministic_gate';
+      scope: 'phase' | 'integration';
+      phaseId: string | null;
+      output: import('./roleRunner.js').DeterministicCommandOutput;
+      reused: boolean;
+    }
+  | {
       type: 'run_finished';
       health?: import('./schema.js').TelemetryState['health'];
       fsmState: FsmState;
@@ -295,6 +302,8 @@ export function applyOrchestratorEvent(
       },
     };
   }
+
+  if (event.type === 'deterministic_gate') return state;
 
   // run_finished
   const rootRole: TreeNodeRole = state.mode === 'orchestrator' ? 'orchestrator' : 'planner';

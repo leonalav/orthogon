@@ -1,6 +1,15 @@
 import { normalizeOpenAIBaseUrl } from './models.js';
 import { deriveFallbackTitle } from './sessions.js';
 import { estimateTextTokens } from './usage.js';
+export class ProviderBudgetExceededError extends Error {
+    reason;
+    retryable = false;
+    constructor(reason, message) {
+        super(message);
+        this.reason = reason;
+        this.name = 'ProviderBudgetExceededError';
+    }
+}
 function estimateMessagesTokens(messages) {
     let imageTokens = 0;
     const serialized = messages
@@ -254,27 +263,119 @@ function mapEffortToAnthropicBudget(effort) {
             return null;
     }
 }
-function parseOpenAIUsage(raw, messages, text, thinking, toolCalls) {
-    const toolText = toolCalls
-        .map((tc) => `${tc.name}${tc.rawArguments || JSON.stringify(tc.arguments)}`)
-        .join('\n');
-    if (!raw || (typeof raw.prompt_tokens !== 'number' && typeof raw.completion_tokens !== 'number')) {
-        return {
-            inputTokens: estimateMessagesTokens(messages),
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: estimateTextTokens([text, toolText].filter(Boolean).join('\n')),
-            reasoningTokens: estimateTextTokens(thinking),
-            isEstimated: true,
-        };
+const DEFAULT_BUDGETED_OUTPUT_TOKENS = 8192;
+function hasHardOutputCap(params) {
+    return params.attemptBudget !== undefined || params.maxOutputTokens !== undefined;
+}
+function isPreauthorizedAttempt(params) {
+    return params.maxOutputTokens !== undefined && params.attemptBudget === undefined;
+}
+function outputCap(value) {
+    const cap = Math.floor(value);
+    if (!Number.isSafeInteger(cap) || cap < 1) {
+        throw new ProviderBudgetExceededError('max_token_budget_exceeded', 'No valid output token allowance remains for the provider attempt.');
+    }
+    return cap;
+}
+function isTokenCount(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function getAnthropicThinkingBudget(effort, modelId) {
+    return /claude-(3-7|sonnet-4|opus-4|4)/i.test(modelId) ? mapEffortToAnthropicBudget(effort) : null;
+}
+function requestedOutputCap(params) {
+    const { maxOutputTokens, maxTokens, provider, modelId, effort } = params;
+    const legacyCap = maxTokens !== undefined && maxTokens > 0 ? outputCap(maxTokens) : undefined;
+    if (maxOutputTokens !== undefined) {
+        return Math.min(outputCap(maxOutputTokens), legacyCap ?? Infinity);
+    }
+    if (legacyCap !== undefined)
+        return legacyCap;
+    const thinking = provider.kind === 'anthropic' ? getAnthropicThinkingBudget(effort, modelId) : null;
+    return Math.max(DEFAULT_BUDGETED_OUTPUT_TOKENS, thinking ? thinking + 4096 : 0);
+}
+async function withOutputReservation(params, prompt, run) {
+    if (!hasHardOutputCap(params))
+        return run();
+    params.signal?.throwIfAborted();
+    const requested = requestedOutputCap(params);
+    // Estimate the serialized prompt and tools, including media and protocol framing.
+    // This is a heuristic, not a provider tokenizer. Estimated usage never refunds the reservation.
+    const inputTokens = params.attemptBudget ? estimateTextTokens(JSON.stringify(prompt)) : 0;
+    const reservation = params.attemptBudget?.({ inputTokens, maxOutputTokens: requested });
+    let reportedUsage;
+    try {
+        const cap = reservation ? Math.min(requested, outputCap(reservation.maxOutputTokens)) : requested;
+        const result = await run(cap);
+        if (reservation && result) {
+            const usage = result.usage;
+            if (!params.signal?.aborted && !usage.isEstimated &&
+                [usage.inputTokens, usage.cacheReadTokens, usage.cacheWriteTokens, usage.outputTokens, usage.reasoningTokens].every(isTokenCount)) {
+                reportedUsage = usage;
+            }
+            else if (usage.isEstimated && usage.inputTokens < inputTokens) {
+                // Keep even the display estimate from dropping schemas/other admitted prompt data.
+                return { ...result, usage: { ...usage, inputTokens } };
+            }
+        }
+        return result;
+    }
+    finally {
+        reservation?.settle(reportedUsage);
+    }
+}
+/** An injected runner is responsible for at most one send and for honoring its explicit cap. */
+export function runInjectedProviderAttempt(runner, params) {
+    const { attemptBudget, ...request } = params;
+    if (!attemptBudget)
+        return runner(params);
+    return withOutputReservation(params, { messages: request.messages, tools: request.tools }, (maxOutputTokens) => runner({ ...request, maxOutputTokens }));
+}
+function fetchProviderAttempt(params, payload, url, headers, applyCap, readResponse) {
+    const { messages, system, contents, systemInstruction, tools } = payload;
+    return withOutputReservation(params, { messages, system, contents, systemInstruction, tools }, async (cap) => {
+        if (cap !== undefined)
+            applyCap(cap);
+        const res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            signal: params.signal,
+            // A 307/308 must not silently resend a POST outside admission control.
+            ...(cap !== undefined ? { redirect: 'manual' } : {}),
+        });
+        return readResponse(res);
+    });
+}
+function estimateTurnUsage(messages, text, thinking, toolCalls) {
+    const toolText = toolCalls.map((tc) => `${tc.name}${tc.rawArguments || JSON.stringify(tc.arguments)}`).join('\n');
+    return {
+        inputTokens: estimateMessagesTokens(messages),
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: estimateTextTokens([text, toolText].filter(Boolean).join('\n')),
+        reasoningTokens: estimateTextTokens(thinking),
+        isEstimated: true,
+    };
+}
+function parseOpenAIUsage(raw, messages, text, thinking, toolCalls, completed) {
+    // An omitted completed flag preserves legacy usage reporting outside capped runs.
+    if (!raw || (completed === undefined
+        ? typeof raw.prompt_tokens !== 'number' && typeof raw.completion_tokens !== 'number'
+        : !completed || !isTokenCount(raw.prompt_tokens) || !isTokenCount(raw.completion_tokens))) {
+        return estimateTurnUsage(messages, text, thinking, toolCalls);
     }
     const promptTotal = raw.prompt_tokens ?? 0;
     const cacheRead = raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens ?? 0;
-    const cacheWrite = raw.cache_creation_input_tokens ?? 0;
-    const inputTokens = Math.max(0, promptTotal - cacheRead);
+    const cacheWrite = (completed ? raw.prompt_tokens_details?.cache_write_tokens : undefined) ?? raw.cache_creation_input_tokens ?? 0;
+    // The Chat Completions prompt total is inclusive of cache reads and writes.
+    if (completed && (!isTokenCount(cacheRead) || !isTokenCount(cacheWrite) || cacheRead + cacheWrite > promptTotal)) {
+        return estimateTurnUsage(messages, text, thinking, toolCalls);
+    }
+    const inputTokens = Math.max(0, promptTotal - cacheRead - (completed ? cacheWrite : 0));
     const completionTotal = raw.completion_tokens ?? 0;
-    const reasoning = raw.completion_tokens_details?.reasoning_tokens ??
-        (thinking ? estimateTextTokens(thinking) : 0);
+    const reportedReasoning = raw.completion_tokens_details?.reasoning_tokens ?? estimateTextTokens(thinking);
+    const reasoning = completed ? Math.min(completionTotal, reportedReasoning) : reportedReasoning;
     const outputTokens = Math.max(0, completionTotal - reasoning);
     return {
         inputTokens,
@@ -631,7 +732,7 @@ export function serializeGeminiContents(messages) {
     return out;
 }
 async function streamOpenAICompatible(params) {
-    const { provider, modelId, messages, effort, tools, maxTokens, signal, onThinkingDelta, onTextDelta, onToolCallStart, } = params;
+    const { provider, modelId, messages, effort, tools, maxTokens } = params;
     const root = normalizeOpenAIBaseUrl(provider.baseUrl);
     if (!root)
         throw new Error(`Provider "${provider.name}" has no endpoint URL configured.`);
@@ -647,6 +748,15 @@ async function streamOpenAICompatible(params) {
         messages: serializeOpenAIMessages(messages),
         stream: true,
     };
+    if (params.pleInference && /^claude-/i.test(modelId)) {
+        const serialized = basePayload.messages;
+        for (const index of new Set([0, serialized.length - 1])) {
+            const message = serialized[index];
+            if (message && typeof message.content === 'string' && message.content) {
+                serialized[index] = { ...message, content: [{ type: 'text', text: message.content, cache_control: { type: 'ephemeral' } }] };
+            }
+        }
+    }
     if (typeof maxTokens === 'number' && maxTokens > 0) {
         basePayload.max_tokens = maxTokens;
     }
@@ -664,24 +774,33 @@ async function streamOpenAICompatible(params) {
     if (reasoningEffort && /^o[134]|gpt-5/i.test(modelId)) {
         basePayload.reasoning_effort = reasoningEffort;
     }
-    // Send stream_options.include_usage=true first; automatically retry once without it if strict proxy returns 400/422
-    let res = await fetch(`${root}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-            ...basePayload,
-            stream_options: { include_usage: true },
-        }),
-        signal,
-    });
-    if (res.status === 400 || res.status === 422) {
-        res = await fetch(`${root}/chat/completions`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(basePayload),
-            signal,
-        });
+    if (params.pleInference && /^gemini-4-argon$/i.test(modelId)) {
+        basePayload.reasoning_effort = effort === 'low' ? 'low' : effort === 'medium' ? 'medium' : 'high';
     }
+    const send = (payload, readResponse) => fetchProviderAttempt(params, payload, `${root}/chat/completions`, headers, (cap) => {
+        if (provider.kind === 'openai' && /^(?:o[134](?:-|$)|gpt-[5-9](?:[.-]|$))/i.test(modelId)) {
+            // The native reasoning-model cap includes both visible and reasoning tokens.
+            delete payload.max_tokens;
+            payload.max_completion_tokens = cap;
+        }
+        else {
+            payload.max_tokens = cap;
+        }
+    }, readResponse);
+    // Some strict proxies reject stream_options. The fallback is a separate admitted fetch.
+    const readResponse = (res) => readOpenAIResponse(res, params);
+    const initial = await send({ ...basePayload, stream_options: { include_usage: true } }, async (res) => {
+        if (!isPreauthorizedAttempt(params) && (res.status === 400 || res.status === 422)) {
+            void res.body?.cancel().catch(() => undefined);
+            return undefined;
+        }
+        return readResponse(res);
+    });
+    return initial ?? send(basePayload, readResponse);
+}
+async function readOpenAIResponse(res, params) {
+    const { messages, onThinkingDelta, onTextDelta, onToolCallStart } = params;
+    const capped = hasHardOutputCap(params);
     if (!res.ok) {
         const msg = await readErrorBody(res);
         throw new ProviderStreamError(msg, {
@@ -736,12 +855,16 @@ async function streamOpenAICompatible(params) {
             thinking,
             toolCalls,
             stopReason,
-            usage: parseOpenAIUsage(json.usage, messages, text, thinking, toolCalls),
+            usage: parseOpenAIUsage(json.usage, messages, text, thinking, toolCalls, capped ? choice?.finish_reason?.toLowerCase() !== 'error' : undefined),
         };
     }
     const partialCalls = new Map();
     let streamError = null;
+    let completed = false;
+    let terminalUsage = false;
     await iterateSseEvents(res.body, (eventName, data) => {
+        if (data === '[DONE]')
+            completed = true;
         if (!data || data === '[DONE]')
             return;
         let parsed;
@@ -763,11 +886,16 @@ async function streamOpenAICompatible(params) {
                 streamError.retryable = true;
             }
         }
-        if (parsed.usage) {
-            lastUsage = parsed.usage;
-        }
         const choice = parsed.choices?.[0];
+        const delta = choice?.delta;
+        if (capped && delta && Object.entries(delta).some(([key, value]) => key !== 'role' && value != null && value !== '' && (!Array.isArray(value) || value.length > 0))) {
+            // Fresh output supersedes both earlier counts and an earlier completion marker.
+            // Process this event's finish reason and usage after the reset.
+            completed = false;
+            terminalUsage = false;
+        }
         if (choice?.finish_reason) {
+            completed = true;
             if (choice.finish_reason.toLowerCase() === 'error' && !streamError) {
                 streamError = {
                     message: 'Upstream stream terminated with finish_reason=error',
@@ -776,7 +904,11 @@ async function streamOpenAICompatible(params) {
             }
             stopReason = mapStopReason(choice.finish_reason);
         }
-        const delta = choice?.delta;
+        if (parsed.usage) {
+            lastUsage = parsed.usage;
+            // A usage-only trailer can precede [DONE], but regular deltas can carry provisional counts.
+            terminalUsage = completed || !choice;
+        }
         if (!delta)
             return;
         const rDelta = delta.reasoning_content ?? delta.reasoning;
@@ -835,18 +967,18 @@ async function streamOpenAICompatible(params) {
         thinking,
         toolCalls,
         stopReason,
-        usage: parseOpenAIUsage(lastUsage, messages, text, thinking, toolCalls),
+        usage: parseOpenAIUsage(lastUsage, messages, text, thinking, toolCalls, capped ? completed && terminalUsage : undefined),
     };
 }
 async function streamAnthropic(params) {
-    const { provider, modelId, messages, effort, tools, maxTokens, signal, onThinkingDelta, onTextDelta, onToolCallStart, } = params;
+    const { provider, modelId, messages, effort, tools, maxTokens } = params;
     const root = provider.baseUrl.trim().replace(/\/+$/, '');
     const systemText = messages
         .filter((m) => m.role === 'system')
         .map((m) => m.content)
         .join('\n\n');
     const convo = applyAnthropicCacheBreakpoints(serializeAnthropicMessages(messages));
-    const defaultMax = maxTokens && maxTokens > 0 ? maxTokens : 8192;
+    const defaultMax = maxTokens && maxTokens > 0 ? maxTokens : DEFAULT_BUDGETED_OUTPUT_TOKENS;
     const payload = {
         model: modelId,
         max_tokens: defaultMax,
@@ -870,22 +1002,28 @@ async function streamAnthropic(params) {
             ...(idx === tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
         }));
     }
-    const budget = mapEffortToAnthropicBudget(effort);
-    if (budget && /claude-(3-7|sonnet-4|opus-4|4)/i.test(modelId)) {
+    const budget = getAnthropicThinkingBudget(effort, modelId);
+    if (budget) {
         payload.max_tokens = Math.max(defaultMax, budget + 4096);
         payload.thinking = { type: 'enabled', budget_tokens: budget };
     }
-    const res = await fetch(`${root}/messages`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
-            'x-api-key': provider.apiKey.trim(),
-            'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(payload),
-        signal,
-    });
+    return fetchProviderAttempt(params, payload, `${root}/messages`, {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'x-api-key': provider.apiKey.trim(),
+        'anthropic-version': '2023-06-01',
+    }, (cap) => {
+        payload.max_tokens = cap;
+        // Enabled thinking requires at least 1024 tokens and must leave room for output.
+        if (budget && cap > 1024)
+            payload.thinking = { type: 'enabled', budget_tokens: Math.min(budget, cap - 1) };
+        else
+            delete payload.thinking;
+    }, (res) => readAnthropicResponse(res, params));
+}
+async function readAnthropicResponse(res, params) {
+    const { messages, onThinkingDelta, onTextDelta, onToolCallStart } = params;
+    const capped = hasHardOutputCap(params);
     if (!res.ok) {
         const msg = await readErrorBody(res);
         throw new ProviderStreamError(msg, {
@@ -901,6 +1039,9 @@ async function streamAnthropic(params) {
     let cacheWriteTokens = 0;
     let outputTokens = 0;
     let sawUsage = false;
+    let sawInputUsage = false;
+    let sawOutputUsage = false;
+    let completed = false;
     let stopReason = 'unknown';
     let streamError = null;
     const partialToolBlocks = new Map();
@@ -921,35 +1062,27 @@ async function streamAnthropic(params) {
             if (parsed.type === 'error' || parsed.error || eventName === 'error') {
                 streamError = extractStreamErrorInfo(parsed.error ?? parsed);
             }
-            const mUsage = parsed.message?.usage;
-            if (mUsage) {
-                sawUsage = true;
-                if (typeof mUsage.input_tokens === 'number')
-                    inputTokens = mUsage.input_tokens;
-                if (typeof mUsage.cache_read_input_tokens === 'number') {
-                    cacheReadTokens = mUsage.cache_read_input_tokens;
-                }
-                if (typeof mUsage.cache_creation_input_tokens === 'number') {
-                    cacheWriteTokens = mUsage.cache_creation_input_tokens;
-                }
-                if (typeof mUsage.output_tokens === 'number')
-                    outputTokens = mUsage.output_tokens;
+            if (capped && (parsed.type === 'content_block_start' || parsed.type === 'content_block_delta')) {
+                completed = false;
+                sawOutputUsage = false;
             }
-            if (parsed.usage) {
+            for (const usage of [parsed.message?.usage, parsed.usage]) {
+                if (!usage)
+                    continue;
                 sawUsage = true;
-                if (typeof parsed.usage.input_tokens === 'number') {
-                    inputTokens = parsed.usage.input_tokens;
+                if (typeof usage.input_tokens === 'number') {
+                    inputTokens = usage.input_tokens;
+                    sawInputUsage = true;
                 }
-                if (typeof parsed.usage.cache_read_input_tokens === 'number') {
-                    cacheReadTokens = parsed.usage.cache_read_input_tokens;
-                }
-                if (typeof parsed.usage.cache_creation_input_tokens === 'number') {
-                    cacheWriteTokens = parsed.usage.cache_creation_input_tokens;
-                }
-                if (typeof parsed.usage.output_tokens === 'number') {
-                    outputTokens = parsed.usage.output_tokens;
-                }
+                if (typeof usage.cache_read_input_tokens === 'number')
+                    cacheReadTokens = usage.cache_read_input_tokens;
+                if (typeof usage.cache_creation_input_tokens === 'number')
+                    cacheWriteTokens = usage.cache_creation_input_tokens;
+                if (typeof usage.output_tokens === 'number')
+                    outputTokens = usage.output_tokens;
             }
+            if (parsed.type === 'message_stop')
+                completed = true;
             if (parsed.type === 'content_block_start' &&
                 parsed.content_block?.type === 'tool_use' &&
                 typeof parsed.index === 'number') {
@@ -987,7 +1120,10 @@ async function streamAnthropic(params) {
             }
             if (parsed.type === 'message_delta' && parsed.delta?.stop_reason) {
                 stopReason = mapStopReason(parsed.delta.stop_reason);
+                completed = true;
             }
+            if (completed && isTokenCount(parsed.usage?.output_tokens))
+                sawOutputUsage = true;
         });
     }
     const toolCalls = Array.from(partialToolBlocks.entries())
@@ -1014,30 +1150,25 @@ async function streamAnthropic(params) {
     if (stopReason === 'unknown') {
         stopReason = toolCalls.length > 0 ? 'tool_use' : 'end_turn';
     }
-    const toolText = toolCalls
-        .map((tc) => `${tc.name}${tc.rawArguments || JSON.stringify(tc.arguments)}`)
-        .join('\n');
-    const usage = sawUsage
+    // A start event alone only carries the initial output count. Do not refund
+    // against it if a stream stops without final usage.
+    const reasoningEstimate = estimateTextTokens(thinking);
+    const reasoningTokens = capped ? Math.min(outputTokens, reasoningEstimate) : reasoningEstimate;
+    const usage = (capped ? completed && sawInputUsage && sawOutputUsage : sawUsage)
         ? {
             inputTokens,
             cacheReadTokens,
             cacheWriteTokens,
-            outputTokens,
-            reasoningTokens: thinking ? estimateTextTokens(thinking) : 0,
+            // Anthropic's output count already includes thinking.
+            outputTokens: capped ? outputTokens - reasoningTokens : outputTokens,
+            reasoningTokens,
             isEstimated: false,
         }
-        : {
-            inputTokens: estimateMessagesTokens(messages),
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: estimateTextTokens([text, toolText].filter(Boolean).join('\n')),
-            reasoningTokens: estimateTextTokens(thinking),
-            isEstimated: true,
-        };
+        : estimateTurnUsage(messages, text, thinking, toolCalls);
     return { text, thinking, toolCalls, stopReason, usage };
 }
 async function streamGoogleGemini(params) {
-    const { provider, modelId, messages, effort, tools, maxTokens, signal, onThinkingDelta, onTextDelta, onToolCallStart, } = params;
+    const { provider, modelId, messages, effort, tools, maxTokens } = params;
     const root = provider.baseUrl.trim().replace(/\/+$/, '');
     const systemText = messages
         .filter((m) => m.role === 'system')
@@ -1063,22 +1194,27 @@ async function streamGoogleGemini(params) {
     if (typeof maxTokens === 'number' && maxTokens > 0) {
         generationConfig.maxOutputTokens = maxTokens;
     }
-    if (effort === 'low' || effort === 'medium' || effort === 'high') {
-        const budget = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 8192;
-        if (/2\.5|gemini-3|gemini-4/i.test(modelId)) {
-            generationConfig.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
-        }
-    }
+    const budget = /2\.5|gemini-3|gemini-4/i.test(modelId)
+        ? effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 8192 : 0
+        : 0;
+    if (budget)
+        generationConfig.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
     if (Object.keys(generationConfig).length > 0) {
         payload.generationConfig = generationConfig;
     }
     const url = `${root}/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(provider.apiKey.trim())}`;
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify(payload),
-        signal,
-    });
+    return fetchProviderAttempt(params, payload, url, {
+        'Content-Type': 'application/json', Accept: 'text/event-stream',
+    }, (cap) => {
+        payload.generationConfig = generationConfig;
+        generationConfig.maxOutputTokens = cap;
+        if (budget)
+            generationConfig.thinkingConfig = { thinkingBudget: Math.min(budget, cap - 1), includeThoughts: true };
+    }, (res) => readGeminiResponse(res, params));
+}
+async function readGeminiResponse(res, params) {
+    const { messages, onThinkingDelta, onTextDelta, onToolCallStart } = params;
+    const capped = hasHardOutputCap(params);
     if (!res.ok) {
         const msg = await readErrorBody(res);
         throw new ProviderStreamError(msg, {
@@ -1094,6 +1230,10 @@ async function streamGoogleGemini(params) {
     let outputTokens = 0;
     let reasoningTokens = 0;
     let sawUsage = false;
+    let sawInputUsage = false;
+    let sawOutputUsage = false;
+    let unreportedThoughts = false;
+    let completed = false;
     let stopReason = 'unknown';
     let streamError = null;
     const toolCalls = [];
@@ -1115,22 +1255,34 @@ async function streamGoogleGemini(params) {
             if (parsed.error || eventName === 'error') {
                 streamError = extractStreamErrorInfo(parsed.error ?? parsed);
             }
+            const candidate = parsed.candidates?.[0];
+            const parts = candidate?.content?.parts ?? [];
+            if (capped && parts.length > 0) {
+                completed = false;
+                sawOutputUsage = false;
+                if (parts.some((part) => part.thought && part.text))
+                    unreportedThoughts = true;
+            }
+            if (candidate?.finishReason)
+                completed = true;
             if (parsed.usageMetadata) {
                 sawUsage = true;
                 if (typeof parsed.usageMetadata.promptTokenCount === 'number') {
                     promptTotal = parsed.usageMetadata.promptTokenCount;
+                    sawInputUsage = true;
                 }
                 if (typeof parsed.usageMetadata.cachedContentTokenCount === 'number') {
                     cacheReadTokens = parsed.usageMetadata.cachedContentTokenCount;
                 }
                 if (typeof parsed.usageMetadata.candidatesTokenCount === 'number') {
                     outputTokens = parsed.usageMetadata.candidatesTokenCount;
+                    sawOutputUsage = completed;
                 }
                 if (typeof parsed.usageMetadata.thoughtsTokenCount === 'number') {
                     reasoningTokens = parsed.usageMetadata.thoughtsTokenCount;
+                    unreportedThoughts = false;
                 }
             }
-            const candidate = parsed.candidates?.[0];
             if (candidate?.finishReason) {
                 if (candidate.finishReason.toUpperCase() === 'ERROR' && !streamError) {
                     streamError = {
@@ -1140,7 +1292,6 @@ async function streamGoogleGemini(params) {
                 }
                 stopReason = mapStopReason(candidate.finishReason);
             }
-            const parts = candidate?.content?.parts ?? [];
             for (const part of parts) {
                 if (part.functionCall?.name) {
                     const id = `gemini_call_${baseCallTs}_${toolCalls.length}`;
@@ -1185,10 +1336,9 @@ async function streamGoogleGemini(params) {
     else if (stopReason === 'unknown') {
         stopReason = 'end_turn';
     }
-    const toolText = toolCalls
-        .map((tc) => `${tc.name}${tc.rawArguments}`)
-        .join('\n');
-    const usage = sawUsage
+    const usage = (capped
+        ? completed && sawInputUsage && sawOutputUsage && !unreportedThoughts && cacheReadTokens <= promptTotal
+        : sawUsage)
         ? {
             inputTokens: Math.max(0, promptTotal - cacheReadTokens),
             cacheReadTokens,
@@ -1197,19 +1347,12 @@ async function streamGoogleGemini(params) {
             reasoningTokens,
             isEstimated: false,
         }
-        : {
-            inputTokens: estimateMessagesTokens(messages),
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: estimateTextTokens([text, toolText].filter(Boolean).join('\n')),
-            reasoningTokens: estimateTextTokens(thinking),
-            isEstimated: true,
-        };
+        : estimateTurnUsage(messages, text, thinking, toolCalls);
     return { text, thinking, toolCalls, stopReason, usage };
 }
 /** Stream a chat completion across OpenAI-compatible, Anthropic, or Google AI providers. */
 export async function streamChatCompletion(params) {
-    const maxRetries = Math.max(0, params.maxRetries ?? 2);
+    const maxRetries = isPreauthorizedAttempt(params) ? 0 : Math.max(0, params.maxRetries ?? 2);
     const baseDelayMs = Math.max(0, params.retryBaseDelayMs ?? 800);
     for (let attempt = 0;; attempt++) {
         let emittedAnyDelta = false;
@@ -1250,6 +1393,8 @@ export async function streamChatCompletion(params) {
             return await streamOpenAICompatible(attemptParams);
         }
         catch (err) {
+            if (err instanceof ProviderBudgetExceededError)
+                throw err;
             const normalizedErr = !params.signal?.aborted &&
                 !(err instanceof ProviderStreamError) &&
                 isTransientNetworkError(err)

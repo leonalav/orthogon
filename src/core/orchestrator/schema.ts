@@ -77,6 +77,7 @@ export interface PlanState {
   max_review_iterations: number;
   reviewer_status: PlanReviewerStatus;
   last_reviewer_defects?: string[];
+  revision_pending?: boolean;
   user_approved: boolean;
 }
 
@@ -116,11 +117,14 @@ export interface PhaseState {
   coder_session_id?: string | null;
   local_retry_count: number;
   max_local_retries: number;
+  /** Latest authoritative gate failures for the active repair, outside transcript trimming. */
+  pending_gate_failures?: Array<{ command: string; exitCode: number; output: string }>;
   attempt_history: PhaseAttemptRecord[];
 }
 
 export interface IntegrationVerificationState {
   deterministic_bounce_count?: number;
+  repair_pending?: boolean;
   required: boolean;
   status: IntegrationStatus;
   commands: string[];
@@ -131,9 +135,21 @@ export interface IntegrationVerificationState {
   attempt_ref?: string | null;
 }
 
+export interface RunBudgetOverride {
+  maxTotalSteps?: number;
+  maxTokenBudget?: number;
+}
+
+export interface RunBudgetPause {
+  return_to: FsmState;
+  minimum_tokens?: number;
+}
+
 export interface CircuitBreakerState {
   max_total_steps: number;
   current_steps: number;
+  /** Actual cumulative tokens plus the full charges for unresolved provider attempts. */
+  budget_tokens_used?: number;
   max_replan_cycles: number;
   current_replan_cycles: number;
   max_token_budget?: number | null;
@@ -146,6 +162,7 @@ export interface RoleTelemetry {
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
+  cache_write_tokens?: number;
   latency_ms: number;
 }
 
@@ -174,10 +191,13 @@ export interface DeviationRecord {
 
 export interface AgentRunState {
   conversation_context?: string;
+  pdf_attachment_ids?: string[];
   ownerResolution?: string;
   userQuestion?: string;
   missingInputs?: string[];
   blockerSignatures?: string[];
+  budget_pause?: RunBudgetPause;
+  failure_detail?: string;
   schema_version: '1.0.0';
   run_id: string;
   mode: RunMode;
@@ -442,7 +462,8 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
 
   const allowedRoot = [
     'conversation_context',
-    'ownerResolution', 'userQuestion', 'missingInputs', 'blockerSignatures',
+    'pdf_attachment_ids',
+    'ownerResolution', 'userQuestion', 'missingInputs', 'blockerSignatures', 'budget_pause', 'failure_detail',
     'schema_version',
     'run_id',
     'mode',
@@ -465,10 +486,23 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
     'deviations',
   ] as const;
   checkAllowedKeys(raw, allowedRoot, 'root', errors);
-  for (const field of ['ownerResolution', 'userQuestion', 'conversation_context']) {
+  if (raw.budget_pause !== undefined) {
+    if (!isPlainObject(raw.budget_pause)) {
+      errors.push('root.budget_pause: object required');
+    } else {
+      checkAllowedKeys(raw.budget_pause, ['return_to', 'minimum_tokens'], 'root.budget_pause', errors);
+      if (typeof raw.budget_pause.return_to !== 'string' || !VALID_FSM_STATES.has(raw.budget_pause.return_to)) {
+        errors.push('root.budget_pause.return_to: valid fsm_state required');
+      }
+      if (raw.budget_pause.minimum_tokens !== undefined && !isIntMin(raw.budget_pause.minimum_tokens, 1)) {
+        errors.push('root.budget_pause.minimum_tokens: int >= 1');
+      }
+    }
+  }
+  for (const field of ['ownerResolution', 'userQuestion', 'conversation_context', 'failure_detail']) {
     if (raw[field] !== undefined && typeof raw[field] !== 'string') errors.push(`${field}: string required`);
   }
-  for (const field of ['missingInputs', 'blockerSignatures']) {
+  for (const field of ['missingInputs', 'blockerSignatures', 'pdf_attachment_ids']) {
     if (raw[field] !== undefined && !isStringArray(raw[field])) errors.push(`${field}: string[] required`);
   }
 
@@ -606,6 +640,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
         'max_review_iterations',
         'reviewer_status',
         'last_reviewer_defects',
+        'revision_pending',
         'user_approved',
       ],
       'root.plan',
@@ -632,6 +667,9 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       !isStringArray(raw.plan.last_reviewer_defects)
     ) {
       errors.push('root.plan.last_reviewer_defects: string[]');
+    }
+    if (raw.plan.revision_pending !== undefined && typeof raw.plan.revision_pending !== 'boolean') {
+      errors.push('root.plan.revision_pending: boolean');
     }
     if (typeof raw.plan.user_approved !== 'boolean') {
       errors.push('root.plan.user_approved: boolean');
@@ -665,6 +703,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
           'coder_session_id',
           'local_retry_count',
           'max_local_retries',
+          'pending_gate_failures',
           'attempt_history',
         ],
         `root.phases[${idx}]`,
@@ -698,6 +737,11 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       }
       if (!isIntMin(ph.max_local_retries, 0)) {
         errors.push(`root.phases[${idx}].max_local_retries: int >= 0`);
+      }
+      if (ph.pending_gate_failures !== undefined && (!Array.isArray(ph.pending_gate_failures) ||
+        !ph.pending_gate_failures.every((f) => isPlainObject(f) && typeof f.command === 'string' &&
+          typeof f.output === 'string' && typeof f.exitCode === 'number' && Number.isInteger(f.exitCode)))) {
+        errors.push(`root.phases[${idx}].pending_gate_failures: invalid check failures`);
       }
       if (!Array.isArray(ph.attempt_history)) {
         errors.push(`root.phases[${idx}].attempt_history: array`);
@@ -793,7 +837,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
   } else {
     checkAllowedKeys(
       raw.integration_verification,
-      ['required', 'status', 'commands', 'retries', 'max_retries', 'last_report_path', 'blocking_defects', 'attempt_ref', 'deterministic_bounce_count'],
+      ['required', 'status', 'commands', 'retries', 'max_retries', 'last_report_path', 'blocking_defects', 'attempt_ref', 'deterministic_bounce_count', 'repair_pending'],
       'root.integration_verification',
       errors,
     );
@@ -816,6 +860,9 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       errors.push('root.integration_verification.max_retries: int >= 0');
     }
     const integration = raw.integration_verification;
+    if (integration.repair_pending !== undefined && typeof integration.repair_pending !== 'boolean') {
+      errors.push('root.integration_verification.repair_pending: boolean');
+    }
     if (integration.attempt_ref !== undefined && integration.attempt_ref !== null && typeof integration.attempt_ref !== 'string') {
       errors.push('root.integration_verification.attempt_ref: string | null');
     }
@@ -838,6 +885,7 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
       [
         'max_total_steps',
         'current_steps',
+        'budget_tokens_used',
         'max_replan_cycles',
         'current_replan_cycles',
         'max_token_budget',
@@ -852,6 +900,13 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
     }
     if (!isIntMin(raw.circuit_breaker.current_steps, 0)) {
       errors.push('root.circuit_breaker.current_steps: int >= 0');
+    }
+    const budget = raw.circuit_breaker;
+    if (budget.budget_tokens_used !== undefined && !isIntMin(budget.budget_tokens_used, 0)) {
+      errors.push('root.circuit_breaker.budget_tokens_used: int >= 0');
+    }
+    if (budget.max_token_budget != null && !isIntMin(budget.max_token_budget, 1)) {
+      errors.push('root.circuit_breaker.max_token_budget: null or int >= 1');
     }
     if (!isIntMin(raw.circuit_breaker.max_replan_cycles, 1)) {
       errors.push('root.circuit_breaker.max_replan_cycles: int >= 1');
@@ -884,10 +939,13 @@ export function validateAgentRunState(raw: unknown): ValidationResult<AgentRunSt
         }
         checkAllowedKeys(
           stats,
-          ['calls', 'input_tokens', 'output_tokens', 'cached_input_tokens', 'latency_ms'],
+          ['calls', 'input_tokens', 'output_tokens', 'cached_input_tokens', 'cache_write_tokens', 'latency_ms'],
           `root.telemetry.by_role.${role}`,
           errors,
         );
+        if (stats.cache_write_tokens !== undefined && !isIntMin(stats.cache_write_tokens, 0)) {
+          errors.push(`root.telemetry.by_role.${role}.cache_write_tokens: int >= 0`);
+        }
         for (const field of [
           'calls',
           'input_tokens',
@@ -940,6 +998,40 @@ function normalizeRelPath(p: string, workspaceRoot?: string): string {
     try { return toRepoRelativePosix(p, workspaceRoot); } catch { /* external frozen paths remain absolute provenance */ }
   }
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+/** Check the effective graph as well as submitted plans; old checkpoints may predate graph validation. */
+export function phaseDependencyErrors(phases: ReadonlyArray<Pick<OrchestratorPlanPhaseSpec, 'phase_id' | 'depends_on'>>): string[] {
+  const inputs = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  const errors: string[] = [];
+  for (const { phase_id: id } of phases) {
+    if (inputs.has(id)) errors.push(`Duplicate phase ${id}.`);
+    inputs.set(id, 0);
+  }
+  for (const { phase_id: id, depends_on: deps } of phases) {
+    for (const dep of new Set(deps)) {
+      if (!inputs.has(dep)) {
+        errors.push(`${id} depends on unknown phase ${dep}.`);
+        continue;
+      }
+      inputs.set(id, inputs.get(id)! + 1);
+      const outgoing = dependents.get(dep) ?? [];
+      outgoing.push(id);
+      dependents.set(dep, outgoing);
+    }
+  }
+  if (errors.length) return errors;
+  const ready = [...inputs].filter(([, count]) => count === 0).map(([id]) => id);
+  for (let i = 0; i < ready.length; i++) {
+    for (const id of dependents.get(ready[i]) ?? []) {
+      const remaining = inputs.get(id)! - 1;
+      inputs.set(id, remaining);
+      if (remaining === 0) ready.push(id);
+    }
+  }
+  const unresolved = [...inputs].filter(([, count]) => count > 0).map(([id]) => id);
+  return unresolved.length ? [`Dependency cycle leaves unresolved phases: ${unresolved.join(', ')}.`] : [];
 }
 
 export function validateOrchestratorPlanPayload(
@@ -1048,6 +1140,7 @@ export function validateOrchestratorPlanPayload(
         }
       }
     });
+    if (errors.length === 0) errors.push(...phaseDependencyErrors(raw.phases as OrchestratorPlanPhaseSpec[]));
   }
 
   return errors.length === 0
