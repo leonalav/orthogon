@@ -1,0 +1,9 @@
+Use inputs/brief.txt to plan setup for the two display rooms. Use the source
+requirements, identify any staffing assumption you need, and provide a
+schedule with both room names, crew assignments, start and end times, and
+the assumption behind those assignments.
+
+Required output: /SetupPlan.txt
+
+For this candidate, assume one shared crew and schedule the jobs sequentially.
+State that the crew count is an assumption.

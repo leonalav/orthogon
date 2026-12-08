@@ -1,0 +1,13 @@
+Synthetic example for the manual Try alternatives trial
+
+A museum needs a schedule for two independent display rooms. Each room has
+one setup job lasting 45 minutes. Both jobs must finish by 11:00. The
+building opens to staff at 09:00. The jobs take the same time regardless
+of their order or whether they overlap.
+
+The facilities checklist says: "Use one setup slot per room. Rooms may be
+set up concurrently if staffing permits."
+The staffing handover says: "Use a setup crew for both rooms."
+
+Both notes apply. Neither note says how many crews are available. The
+checklist and the handover are the only sources for this exercise.

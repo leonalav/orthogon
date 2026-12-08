@@ -7,7 +7,7 @@ import { writeFileAtomicSync } from '../orchestrator/stateStore.js';
 import { outputContract } from './handIn.js';
 import { validateOutput } from './outputs.js';
 import { sha256 } from './pagination.js';
-export const SAFE_DRAFT_PROMPT = 'Safe draft. Use engineer_draft write to put a valid skeleton at every required path early. Then fill every deliverable and write each completed file immediately. Run applicable deterministic rule and cross-file checks and checkpoint the draft. Inspect outstanding failures before improving.';
+export const SAFE_DRAFT_PROMPT = 'Safe draft. Use engineer_draft write to put a valid skeleton at every required path early. Then fill every deliverable and write each completed file immediately. Run engineer_check for each applicable rule using its exact ID and verified facts. For schedule checks use JOB | CREW | HH:MM | HH:MM rows, no pipe-delimited header, and Staffing assumption: N crews. Inspect the result of each check, correct unresolved definitions or failing outputs, then checkpoint the draft. Inspect outstanding failures before improving.';
 export const IMPROVE_PROMPT = 'Improve. Make a small change tied to the declared objective. Open a candidate, write only its changed deliverables, and finish it to check and publish the result. Read the improvement evidence before making another change.';
 export const draftEvidenceKinds = ['snapshots', 'improvements', 'objectives'];
 function relative(name) {
@@ -273,6 +273,8 @@ export class EngineerDraft {
                 attempt.status = 'interrupted';
                 attempt.reason = 'Interrupted before publication committed.';
                 delete state.pending;
+                if (state.active?.status === 'incomplete')
+                    delete state.active;
                 this.save(state);
                 return { status: 'recovered' };
             }
@@ -411,6 +413,52 @@ export class EngineerDraft {
             delete state.pending;
             this.save(state);
             return { status: attempt.status, candidate: attempt.id, reason: attempt.reason };
+        });
+    }
+    async promoteAlternative(root, candidateRoot, signal) {
+        return withRunLease(this.runDir, async () => {
+            const actual = fs.realpathSync(root);
+            const state = this.state() ?? { root: actual, marks: {}, drafts: [], improvements: [] };
+            if (state.root !== actual || state.pending)
+                throw new Error('Baseline is unavailable for alternative publication.');
+            const baseline = await this.snapshot(actual, this.issues(actual), undefined, signal);
+            const candidate = await this.snapshot(candidateRoot, [], undefined, signal);
+            if (baseline.status === 'verified' || candidate.status !== 'verified')
+                return { status: 'rejected', reason: 'Candidate must improve an incomplete baseline and pass all checks.' };
+            if (!isDeepStrictEqual(baseline.files, this.collect(actual)) ||
+                !isDeepStrictEqual(candidate.files, this.collect(candidateRoot)) ||
+                !isDeepStrictEqual(baseline.checkDefinitions, candidate.checkDefinitions) ||
+                !isDeepStrictEqual(baseline.rules.map(rule => rule.revision), candidate.rules.map(rule => rule.revision)))
+                throw new Error('Alternative comparison became stale.');
+            signal?.throwIfAborted();
+            const previous = new Map(baseline.files.map(file => [file.path, file.sha256]));
+            const proposed = new Map(candidate.files.map(file => [file.path, file.sha256]));
+            const changedPaths = [...new Set([...previous.keys(), ...proposed.keys()])].filter(name => previous.get(name) !== proposed.get(name)).sort();
+            const id = randomUUID();
+            const createdDirectories = new Set();
+            for (const name of changedPaths.filter(name => proposed.has(name))) {
+                const parts = name.split('/');
+                for (let depth = 1; depth < parts.length; depth++) {
+                    const directory = parts.slice(0, depth).join('/');
+                    if (!location(actual, directory))
+                        createdDirectories.add(directory);
+                }
+            }
+            const attempt = { id, base: baseline.id, status: 'publishing', marks: {}, snapshot: candidate,
+                changedPaths, createdDirectories: [...createdDirectories].sort((a, b) => b.length - a.length) };
+            state.active = baseline;
+            state.pending = id;
+            state.improvements.push(attempt);
+            this.save(state);
+            this.apply(actual, candidate.files, changedPaths, id);
+            if (!isDeepStrictEqual(candidate.files, this.collect(actual)))
+                throw new Error('Published candidate bytes changed.');
+            state.marks = Object.fromEntries(candidate.files.map(file => [file.path, { sha256: file.sha256, completion: 'complete' }]));
+            state.active = candidate;
+            attempt.status = 'promoted';
+            delete state.pending;
+            this.save(state);
+            return { status: 'promoted', id };
         });
     }
 }

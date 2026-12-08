@@ -7,8 +7,9 @@ import { normalizeQuantity, type Quantity } from './units.js';
 import type { FileEntry, Locator, SourceRecord, ReadRequest } from './types.js';
 
 export type EvidenceKind = 'facts' | 'rules' | 'coverage';
-export const READ_FILES_PROMPT = 'Read the files. Inspect the file map and revision hints. Mark every deciding source and read it in full, following each continuation. Record every requirement, value and exception as exact facts at its source locator. Confirm each deciding visual region independently. Resolve precedence clause by clause, including unchanged clauses. Write the Rules list with stable IDs, evidence and check methods. Treat safety, code and feasibility as must-pass.';
-export const OMISSIONS_PROMPT = 'Review the file map, deciding-source coverage, exact facts and Rules list in a separate omissions pass. Look specifically for missing requirements and exceptions, incomplete reads, failed pages, unresolved visual regions, and misleading revision hints. Amend affected rules with exact evidence and a reason. Verify each rule has a valid fact and usable check method.';
+export const CHECK_METHODS = 'Start checkMethod with one supported method: recalculate (calculation), cross-file (agreement), formula, geometry, look-up (exact source quote), schedule (clocked work slots), schema, or read-through. Include a colon and explanation if needed. For schedule rules cite the source facts for count, duration, earliest and latest times, or staffing; use actual clocked rows rather than claimed totals.';
+export const READ_FILES_PROMPT = 'Read the files. Inspect the file map and revision hints. Mark every deciding source and read it in full, following each continuation. Record every requirement, value and exception as exact facts at its source locator. Confirm each deciding visual region independently. Resolve precedence clause by clause, including unchanged clauses. Write the Rules list with stable IDs, evidence and check methods. Treat safety, code and feasibility as must-pass. ' + CHECK_METHODS;
+export const OMISSIONS_PROMPT = 'Review the file map, deciding-source coverage, exact facts and Rules list in a separate omissions pass. Look specifically for missing requirements and exceptions, incomplete reads, failed pages, unresolved visual regions, and misleading revision hints. Amend affected rules with exact evidence and a reason. Verify each rule has a valid fact and usable check method. ' + CHECK_METHODS;
 export interface FactInput {
   fileId: string;
   sha256: string;
@@ -28,6 +29,7 @@ export interface RuleInput {
   factIds: string[];
   checkMethod: string;
   precedence?: { status: 'resolved' | 'unresolved'; rationale: string; factIds: string[] };
+  alternatives?: { interpretations: string[]; reason: string; factIds: string[] };
   reason: string;
 }
 type Interval = [number, number];
@@ -202,6 +204,14 @@ export class RunEvidence {
     signal?.throwIfAborted();
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(input.id) || !input.requirement?.trim() || !input.reason?.trim()
       || !Array.isArray(input.factIds) || !['must-pass', 'nice-to-have'].includes(input.classification)) throw new Error('Invalid rule definition.');
+    if (input.alternatives && (!Array.isArray(input.alternatives.interpretations) ||
+      input.alternatives.interpretations.length !== 2 ||
+      input.alternatives.interpretations.some(value => typeof value !== 'string' || !value.trim()) ||
+      new Set(input.alternatives.interpretations.map(value => value.trim().toLowerCase())).size !== 2 ||
+      !input.alternatives.reason?.trim() || !Array.isArray(input.alternatives.factIds) ||
+      !input.alternatives.factIds.length || input.alternatives.factIds.some(id => !input.factIds.includes(id)))) {
+      throw new Error('Alternatives require two distinct interpretations, a reason and governing rule facts.');
+    }
     const file = this.file('rules', input.id);
     const history = load<RuleInput[]>(file) ?? [];
     if (!isDeepStrictEqual(history.at(-1), input)) atomic(file, [...history, input]);
@@ -214,7 +224,7 @@ export class RunEvidence {
       const rule = history.at(-1)!;
       const references = [...rule.factIds, ...(rule.precedence?.factIds ?? [])];
       const valid = rule.factIds.length > 0 && references.every(id => facts.some(fact => fact.id === id && fact.status === 'verified'));
-      const method = typeof rule.checkMethod === 'string' && /^(recalculate|look[ -]?up|schema|read-through|cross-file|geometry|formula)(?:\b|:)/i.test(rule.checkMethod.trim());
+      const method = typeof rule.checkMethod === 'string' && /^(recalculate|look[ -]?up|schema|read-through|cross-file|geometry|formula|schedule)(?:\b|:)/i.test(rule.checkMethod.trim());
       const precedence = !rule.precedence || (rule.precedence.status === 'resolved' && rule.precedence.rationale.trim()
         && new Set(rule.precedence.factIds).size >= 2);
       return { ...rule, history, revision: sha256(JSON.stringify(history)), evidence: references,

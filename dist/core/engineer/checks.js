@@ -198,6 +198,82 @@ export class EngineerChecks {
                 expected: { fileId: fact.fileId, sha256: fact.sha256, locator: fact.locator, quote: fact.quote },
             } };
     }
+    async schedule(root, check, ruleFacts) {
+        const facts = await this.index.evidenceRecords('facts');
+        const source = (id) => {
+            const fact = facts.find(item => item.id === id && item.status === 'verified' && ruleFacts.includes(item.id));
+            if (!fact)
+                throw new Error('Schedule constraint lacks a verified fact belonging to the rule.');
+            return fact;
+        };
+        const { bytes, digest } = await this.fileRecords(root, check.path);
+        const lines = bytes.toString('utf8').split(/\r?\n/);
+        const clock = (value) => {
+            const match = /^(\d{2}):(\d{2})$/.exec(value);
+            if (!match || Number(match[1]) >= 24 || Number(match[2]) >= 60)
+                throw new Error('Invalid clock time.');
+            return Number(match[1]) * 60 + Number(match[2]);
+        };
+        const rows = lines.filter(line => line.includes('|')).map(line => {
+            const parts = line.split('|').map(part => part.trim());
+            if (parts.length !== 4 || !parts[0] || !parts[1])
+                throw new Error('Expected job | crew | HH:MM | HH:MM.');
+            return { job: parts[0].toLowerCase(), crew: parts[1].toLowerCase(), start: clock(parts[2]), end: clock(parts[3]) };
+        });
+        if (!rows.length || rows.some(row => row.end <= row.start))
+            return { passed: false, evidence: { path: check.path, sha256: digest, rows } };
+        const constraints = {};
+        const outcomes = [];
+        if (check.countFact) {
+            const quote = source(check.countFact).quote;
+            const match = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:independent\s+)?(?:display\s+)?(?:rooms|jobs|tasks)\b/i.exec(quote);
+            if (!match)
+                throw new Error('Job count is missing from the cited source.');
+            const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+            const count = /^\d+$/.test(match[1]) ? Number(match[1]) : words.indexOf(match[1].toLowerCase());
+            constraints.count = count;
+            outcomes.push(rows.length === count && new Set(rows.map(row => row.job)).size === count);
+        }
+        if (check.durationFact) {
+            const match = /\b(\d+)\s+minutes?\b/i.exec(source(check.durationFact).quote);
+            if (!match)
+                throw new Error('Duration is missing from the cited source.');
+            constraints.duration = Number(match[1]);
+            outcomes.push(rows.every(row => row.end - row.start === constraints.duration));
+        }
+        for (const [kind, id] of [['earliest', check.earliestFact], ['latest', check.latestFact]]) {
+            if (!id)
+                continue;
+            const times = source(id).quote.match(/\b\d{2}:\d{2}\b/g);
+            if (times?.length !== 1)
+                throw new Error('Clock bound is missing or ambiguous in the cited source.');
+            const value = clock(times[0]);
+            constraints[kind] = value;
+            outcomes.push(rows.every(row => kind === 'earliest' ? row.start >= value : row.end <= value));
+        }
+        const staffingEvidence = facts.filter(fact => fact.status === 'verified' && ruleFacts.includes(fact.id) &&
+            /\b(?:crew|crews|staffing)\b/i.test(fact.quote));
+        if (check.staffingFact || staffingEvidence.length) {
+            if (check.staffingFact && !/\b(?:crew|crews|staffing)\b/i.test(source(check.staffingFact).quote))
+                throw new Error('The cited staffing fact does not identify staffing.');
+            const assumptions = lines.map(line => /^Staffing assumption:\s*(\d+)\s+crews?\s*$/i.exec(line.trim())).filter(Boolean);
+            const assumed = assumptions.length === 1 ? Number(assumptions[0][1]) : 0;
+            constraints.assumedCrews = assumed;
+            const caps = staffingEvidence.flatMap(fact => [...fact.quote.matchAll(/\b(?:at most|maximum of|only)\s+(\d+)\s+crews?\b/gi)]
+                .map(match => Number(match[1])));
+            if (caps.length) {
+                const maximumCrews = Math.min(...caps);
+                constraints.maximumCrews = maximumCrews;
+                outcomes.push(assumed <= maximumCrews);
+            }
+            outcomes.push(assumed > 0 && new Set(rows.map(row => row.crew)).size <= assumed &&
+                rows.every((row, i) => rows.slice(i + 1).every(other => row.crew !== other.crew || row.end <= other.start || other.end <= row.start)));
+        }
+        if (!outcomes.length)
+            throw new Error('At least one cited schedule constraint is required.');
+        return { passed: outcomes.every(Boolean), evidence: { path: check.path, sha256: digest, rows, constraints,
+                sourceFacts: [check.countFact, check.durationFact, check.earliestFact, check.latestFact, check.staffingFact].filter(Boolean) } };
+    }
     async evaluate(root, definition, revision, signal) {
         const base = { id: definition.id, ruleId: definition.ruleId, revision };
         try {
@@ -206,10 +282,11 @@ export class EngineerChecks {
                 return { ...base, status: 'unresolved', diagnostic: 'Rule or its source evidence unresolved.' };
             if (rule.revision !== revision)
                 return { ...base, status: 'unchecked', diagnostic: 'Rule definition amended; fresh check required.' };
-            if (!['formula', 'agreement', 'calculation', 'quote'].includes(definition.kind))
+            if (!['formula', 'agreement', 'calculation', 'quote', 'schedule'].includes(definition.kind))
                 throw new Error('Unknown check kind.');
             const method = rule.checkMethod.trim().toLowerCase();
-            if (!/^(formula|cross-file|geometry|recalculate|look[ -]?up)\b/.test(method)
+            if (!/^(formula|cross-file|geometry|recalculate|look[ -]?up|schedule)\b/.test(method)
+                || (method.startsWith('schedule') !== (definition.kind === 'schedule'))
                 || (method.startsWith('formula') && definition.kind !== 'formula')
                 || (method.startsWith('cross-file') && definition.kind !== 'agreement')
                 || (method.startsWith('geometry') && (definition.kind !== 'calculation' || !definition.operands.some(operand => operand.kind === 'geometry')))
@@ -229,7 +306,8 @@ export class EngineerChecks {
                 }
             }
             const result = definition.kind === 'formula' ? await this.formula(root, definition, signal)
-                : definition.kind === 'quote' ? await this.quote(root, definition) : await this.numeric(root, definition);
+                : definition.kind === 'quote' ? await this.quote(root, definition)
+                    : definition.kind === 'schedule' ? await this.schedule(root, definition, rule.factIds) : await this.numeric(root, definition);
             return { ...base, status: result.passed === undefined ? 'unresolved' : result.passed ? 'passed' : 'failed', evidence: result.evidence,
                 diagnostic: 'diagnostic' in result ? result.diagnostic : undefined };
         }

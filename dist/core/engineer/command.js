@@ -51,8 +51,8 @@ function parseCursor(flags) {
 }
 export async function runEngineerCommand(args, cwd = process.cwd(), attachments, signal) {
     if (isEngineerRunCommand(args)) {
-        const { runId, stage, profile, manifest, files, findings, spend, stop } = await runEngineerEntry(args, { cwd, config: loadConfig(), attachments, signal });
-        return JSON.stringify({ runId, stage, profile, manifest, files, findings, spend, stop });
+        const { runId, stage, profile, manifest, files, findings, spend, stop, alternatives } = await runEngineerEntry(args, { cwd, config: loadConfig(), attachments, signal });
+        return JSON.stringify({ runId, stage, profile, manifest, files, findings, spend, stop, alternatives });
     }
     const [command, directory, selection, ...rest] = args;
     if (command === 'setup' && args.length === 4) {

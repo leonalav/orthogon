@@ -282,6 +282,8 @@ export class EngineerIndex {
     }
     draftAction(root, action, signal) { return this.draft.run(root, action, signal); }
     draftStatus(root) { return this.draft.status(root); }
+    compareAlternative(root, signal) { return this.checks.guard(root, { publish: false, signal }); }
+    promoteAlternative(root, candidate, signal) { return this.draft.promoteAlternative(root, candidate, signal); }
     deliverableFiles(root) { return this.draft.files(root); }
     runReview(root, options) { return this.review.run(root, options); }
     runReviewLoop(root, options) { return this.review.loop(root, options); }
@@ -294,7 +296,7 @@ export class EngineerIndex {
     reviewReadTools(evidence) {
         return createEngineerTools(this, { readEvidence: evidence }).filter(tool => ['engineer_map', 'engineer_search', 'engineer_geometry', 'engineer_read'].includes(tool.name));
     }
-    runDeliveryModel(root, options, hasRules) {
+    runDeliveryModel(root, options, hasRules, alternative) {
         const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => !['engineer_governing', 'engineer_rule', 'engineer_fact', 'engineer_draft', 'engineer_check', 'engineer_guard'].includes(tool.name) &&
             (hasRules || tool.name !== 'engineer_evidence'));
         tools.push({
@@ -314,7 +316,9 @@ export class EngineerIndex {
             },
         });
         const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
-        const prompt = 'Complete the deliverables. Read the deciding sources and write the completed files to the exact required paths.';
+        const prompt = alternative ? 'Try alternatives. Independently produce a complete deliverable using this approach: ' + alternative +
+            '\nUse the same current rules and exact grader paths. Read engineer_evidence with kind checks before writing. Preserve the format required by those check definitions. For schedule checks write JOB | CREW | HH:MM | HH:MM rows with no pipe-delimited header and a line Staffing assumption: N crews. Write each completed output. Preserve any remaining uncertainty.'
+            : 'Complete the deliverables. Read the deciding sources and write the completed files to the exact required paths.';
         return runEngineerSession(this, root, prompt + (hasRules ? ' Read the recorded Rules list before producing outputs.' : ''), bindOutputRoot(tools, root), 'executor', effort, options);
     }
     runDraftModel(root, stage, options) {
@@ -324,11 +328,13 @@ export class EngineerIndex {
         const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
         return runEngineerSession(this, root, stage === 'safe-draft' ? SAFE_DRAFT_PROMPT : IMPROVE_PROMPT, bindOutputRoot(tools, root), 'executor', effort, options);
     }
-    runSourceModel(root, stage, options) {
+    runSourceModel(root, stage, options, alternatives = false) {
         const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => !['engineer_draft', 'engineer_check', 'engineer_guard'].includes(tool.name));
         const supported = getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId);
         const effort = stage === 'read' ? supported.at(-1) ?? 'auto' : reconcileEffort('medium', supported);
-        return runEngineerSession(this, root, stage === 'read' ? READ_FILES_PROMPT : OMISSIONS_PROMPT, tools, 'executor', effort, options);
+        const prompt = (stage === 'read' ? READ_FILES_PROMPT : OMISSIONS_PROMPT) + (alternatives
+            ? ' If the governing sources support two materially different designs and lack a decisive check, record alternatives on the relevant rule with two distinct interpretations, the reason no check resolves the choice, and cited verified fact IDs. Do not propose alternatives for ordinary verified decisions.' : '');
+        return runEngineerSession(this, root, prompt, tools, 'executor', effort, options);
     }
     async readAndReview(model, vision) {
         const tools = createEngineerTools(this, { vision });

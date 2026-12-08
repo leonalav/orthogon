@@ -115,7 +115,7 @@ export function analyzeExperiment(expected: readonly Coordinates[], observations
 export function computePlot(report: ReturnType<typeof analyzeExperiment>) {
   const xml = (str: string) => str.replace(/[<>&"']/g, char => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[char]!);
   const series = [['seconds', 'Elapsed time (s)'], ['tokens', 'Reported tokens'], ['costUsd', 'Measured cost (USD)']] as const;
-  const colors = ['#111827', '#1d4ed8', '#0e7490', '#a16207', '#be185d'];
+  const colors = ['#111827', '#1d4ed8', '#0e7490', '#a16207', '#be185d', '#7c3aed'];
   const rows = series.map(([metric, label], index) => {
     const points = report.compute.filter(item => item[metric] !== null);
     const max = Math.max(1, ...points.map(item => item[metric]!));

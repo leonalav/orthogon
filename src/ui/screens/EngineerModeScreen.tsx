@@ -8,7 +8,7 @@ const stages = {
   setup: ['Set up', 'none'], read: ['Read the files', 'deep'], rules: ['Rules list', 'normal'],
   solve: ['Complete deliverables', 'normal'],
   'safe-draft': ['Safe draft', 'normal'], improve: ['Improve', 'normal'], review: ['Fresh-eyes check', 'deep'],
-  fix: ['Fix', 'normal'], 'hand-in': ['Hand-in check', 'none'], done: ['Hand-in check', 'none'],
+  fix: ['Fix', 'normal'], alternatives: ['Try alternatives', 'normal'], 'hand-in': ['Hand-in check', 'none'], done: ['Hand-in check', 'none'],
 } as const;
 
 export function EngineerModeScreen({ view, onCancel, onClose }: {

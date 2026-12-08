@@ -8,9 +8,9 @@ import { attachedPdfInputs } from '../pdfAttachments.js';
 import type { MediaAttachment } from '../media.js';
 import { matchesPermissionRule } from '../permissions.js';
 import { isSensitivePath, toDisplayRelPath } from '../tools/paths.js';
-import { readEngineerRun, resumeEngineerRun, startEngineerRun } from './controller.js';
+import { readEngineerRun, resumeEngineerRun, startEngineerRun, type EngineerConfiguration } from './controller.js';
 
-export const engineerRunUsage = 'Usage: /engineer run <task-file> [--input <directory>] [--output <directory>] [--model <alias>] | /engineer resume <run-id>';
+export const engineerRunUsage = 'Usage: /engineer run <task-file> [--input <directory>] [--output <directory>] [--model <alias>] [--configuration A1–A5] | /engineer resume <run-id>';
 
 function workspacePath(cwd: string, name: string) {
   const absolute = path.resolve(cwd, name);
@@ -67,7 +67,7 @@ export async function runEngineerEntry(args: string[], context: RunContext) {
   const flags = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
     const [flag, value] = rest.slice(i, i + 2);
-    if (!['--input', '--output', '--model'].includes(flag) || !value || flags.has(flag)) throw new Error(engineerRunUsage);
+    if (!['--input', '--output', '--model', '--configuration'].includes(flag) || !value || flags.has(flag)) throw new Error(engineerRunUsage);
     flags.set(flag, value);
   }
   const taskFile = workspacePath(workspace, primary);
@@ -84,6 +84,7 @@ export async function runEngineerEntry(args: string[], context: RunContext) {
   const runId = randomUUID();
   if (!bindings.some(binding => binding.alias === resolved.binding.alias)) bindings.push(resolved.binding);
   return { runId, ...await startEngineerRun({ runDir: path.join(runs, runId), outputRoot, root: inputRoot, task,
+    configuration: flags.get('--configuration') as EngineerConfiguration | undefined,
     additionalFiles: attachedPdfInputs(context.attachments), profile: { kind: 'lab', defaultBinding: resolved.binding.alias },
   }, environment(runId)) };
 }

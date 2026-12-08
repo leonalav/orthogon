@@ -81,6 +81,36 @@ test('guard validates required multiple paths and rejects case mismatch, empty a
   assert.equal(guard().status, 'passed');
 });
 
+test('clock schedule check independently derives timing from output and verified source facts', async t => {
+  const { directory, container } = await fixture(t, 'Required output: /unused.txt');
+  const source = path.join(directory, 'schedule-input');
+  fs.mkdirSync(source);
+  const text = 'Two jobs\nEach job lasts 45 minutes.\nStart at or after 09:00.\nFinish by 11:00.\nUse one crew per job. Staffing is unspecified.\n';
+  write(source, 'schedule.txt', text);
+  const index = await setupEngineer({ root: source, runDir: path.join(directory, 'schedule-run'), task: 'Required output: /plan.txt' });
+  const fileId = index.fileMap.files[0].id;
+  index.governing(fileId, 'Schedule requirements');
+  const read = JSON.parse(index.read({ fileId }));
+  const facts = [];
+  for (const item of read.items) {
+    const fact = await index.saveFact({ fileId, sha256: digest(text), quote: item.text, record: item.record,
+      offset: item.offset, locator: item.locator });
+    assert.equal(fact.status, 'verified');
+    facts.push(fact.id);
+  }
+  await index.saveRule({ id: 'schedule', requirement: 'Meet documented schedule constraints', classification: 'must-pass',
+    factIds: facts, checkMethod: 'schedule', reason: 'Source' });
+  const check = { id: 'slots', ruleId: 'schedule', kind: 'schedule', path: '/plan.txt',
+    countFact: facts[0], durationFact: facts[1], earliestFact: facts[2], latestFact: facts[3], staffingFact: facts[4] } as const;
+  assert.equal((await index.evidenceRecords('rules'))[0].status, 'unchecked');
+  write(container, 'plan.txt', 'A | C1 | 09:00 | 09:45\nB | C1 | 09:45 | 10:30\nStaffing assumption: 1 crew\n');
+  assert.equal((await index.check(container, check)).status, 'passed');
+  write(container, 'plan.txt', 'A | C1 | 09:00 | 09:45\nB | C1 | 09:15 | 10:00\nStaffing assumption: 1 crew\n');
+  assert.equal((await index.guard(container)).rules[0].status, 'failed');
+  write(container, 'plan.txt', 'A | C1 | 09:00 | 09:45\nB | C2 | 09:00 | 09:45\nStaffing assumption: 2 crews\n');
+  assert.equal((await index.guard(container)).rules[0].status, 'passed');
+});
+
 test('memo, workbook and schedule agree in SI, with exact two-sided evidence and failure attribution', async t => {
   const { container, runDir, index, fact } = await fixture(t, 'Output directory: /submission/');
   await index.saveRule({ id: 'agreement', requirement: 'Consistent depth', classification: 'must-pass', checkMethod: 'cross-file', factIds: [fact.id], reason: 'Initial' });

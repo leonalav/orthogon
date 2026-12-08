@@ -69,3 +69,68 @@ test('controller runs cumulative A1–A4 through the real guard and excludes dis
     assert.equal(fs.existsSync(path.join(runDir, 'evidence', 'draft', 'state.json')), configuration >= 'A3');
   }
 });
+
+test('A5 evaluates only admitted ambiguities, retains a passing baseline on a tie, and promotes checked bytes when missing', async t => {
+  for (const scenario of ['tie', 'missing-output', 'ordinary', 'denied'] as const) {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const directory = workspace(t);
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(outputRoot);
+  const inputRoot = path.join(directory, 'input');
+  fs.mkdirSync(inputRoot);
+  const quote = 'Either layout may be used.\n';
+  fs.writeFileSync(path.join(inputRoot, 'brief.txt'), quote);
+  const baseline = 'Baseline memo\n';
+  let factId = '';
+  let alternativeCalls = 0;
+  const llmRunner: LlmRunner = async request => {
+    const prompt = request.messages[0].content;
+    const tools = request.messages.filter(message => message.role === 'tool');
+    let call: [string, Record<string, unknown>] | undefined;
+    let answer = 'Ready';
+    if (prompt.startsWith('Read the files.')) {
+      const map = JSON.parse(prompt.slice(prompt.indexOf('\n\n') + 2));
+      const fileId = map.files[0].id;
+      if (!tools.length) call = ['engineer_read', { fileId }];
+      else if (tools.length === 1) {
+        const item = JSON.parse(tools[0].content).items[0];
+        call = ['engineer_fact', { fileId, sha256: digest(quote), locator: item.locator, record: item.record, offset: item.offset, quote: item.text }];
+      } else if (tools.length === 2) {
+        factId = JSON.parse(tools[1].content).id;
+        call = ['engineer_rule', { id: 'layout', requirement: 'Consider both layouts', classification: 'nice-to-have',
+          factIds: [factId], reason: 'Source permits both', checkMethod: 'read-through',
+          ...(scenario === 'ordinary' ? {} : { alternatives: { interpretations: ['Choose layout A', 'Choose layout B'],
+            reason: 'No selection criterion in source', factIds: [factId] } }) }];
+      }
+    } else if (prompt.startsWith('Safe draft.') && !tools.length && scenario !== 'missing-output') call = ['engineer_draft', { action: 'write', completion: 'complete',
+      path: '/Memo.txt', data: Buffer.from(baseline).toString('base64') }];
+    else if (prompt.startsWith('Fresh-eyes check.')) {
+      if (!tools.length && scenario !== 'missing-output') call = ['engineer_review_output', { path: '/Memo.txt' }];
+      else answer = '{"findings":[]}';
+    } else if (prompt.startsWith('Try alternatives.')) {
+      assert.equal(request.modelId, 'model');
+      if (scenario === 'missing-output') assert.equal(fs.existsSync(path.join(outputRoot, 'Memo.txt')), false);
+      else assert.equal(fs.readFileSync(path.join(outputRoot, 'Memo.txt'), 'utf8'), baseline);
+      if (!tools.length) {
+        alternativeCalls++;
+        call = ['engineer_write_output', { path: '/Memo.txt', data: Buffer.from('Alternative ' + alternativeCalls + '\n').toString('base64') }];
+      }
+    }
+    return { text: answer, thinking: '', usage: { inputTokens: 15, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, isEstimated: false },
+      stopReason: call ? 'tool_use' : 'end_turn', toolCalls: call ? [{ id: 'tool', name: call[0],
+        arguments: call[1], rawArguments: JSON.stringify(call[1]) }] : [] };
+  };
+  const runDir = path.join(directory, 'run');
+  const result = await startEngineerRun({ root: inputRoot, outputRoot, runDir, task: 'Required output: /Memo.txt',
+    profile: { kind: 'lab', defaultBinding: 'fixture' }, configuration: 'A5', targetMs: 100_000,
+    limits: scenario === 'denied' ? { calls: 13 } : undefined },
+    { config: createEmptyConfig(), bindings: [binding], llmRunner, now: () => 0 });
+  const expectsAlternatives = scenario === 'tie' || scenario === 'missing-output';
+  assert.equal(alternativeCalls, expectsAlternatives ? 2 : 0, scenario);
+  assert.equal(result.manifest?.status, 'passed');
+  assert.equal(result.files[0].sha256, digest(scenario === 'missing-output' ? 'Alternative 1\n' : baseline), scenario);
+  assert.equal(result.alternatives?.selected, expectsAlternatives ? scenario === 'missing-output' ? 'candidate-1' : 'baseline' : undefined);
+  assert.equal(result.alternatives?.candidates.length, expectsAlternatives ? 2 : undefined);
+  assert.equal(result.spend.attempts.filter(item => item.stage === 'alternatives').length, expectsAlternatives ? 4 : 0);
+  }
+});

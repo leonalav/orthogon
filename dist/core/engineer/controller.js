@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { ProviderBudgetExceededError, runInjectedProviderAttempt } from '../llm.js';
 import { withRunLease } from '../orchestrator/runLease.js';
 import { RoleExecutionError } from '../orchestrator/roleRunner.js';
@@ -23,13 +24,14 @@ export function engineerSchedule({ agentTimeoutSec = null, targetMs = defaultTar
         'safe-draft': Math.floor(deadline * 0.45), improve: Math.floor(deadline * 0.60),
         reserve: Math.floor(deadline * 0.90), deadline };
 }
-const defaultBindings = ['read', 'rules', 'safe-draft', 'improve', 'review', 'fix', 'solve'];
+const defaultBindings = ['read', 'rules', 'safe-draft', 'improve', 'review', 'fix', 'solve', 'alternatives'];
 export const engineerConfigurations = {
     A0: { native: true, setup: false, guard: false, rules: false, draft: false, review: false },
     A1: { native: false, setup: true, guard: true, rules: false, draft: false, review: false },
     A2: { native: false, setup: true, guard: true, rules: true, draft: false, review: false },
     A3: { native: false, setup: true, guard: true, rules: true, draft: true, review: false },
     A4: { native: false, setup: true, guard: true, rules: true, draft: true, review: true },
+    A5: { native: false, setup: true, guard: true, rules: true, draft: true, review: true, alternatives: true },
 };
 function endpoint(value) {
     const url = new URL(value);
@@ -88,8 +90,8 @@ export function readEngineerRun(runDir) {
 }
 export async function startEngineerRun(options, environment) {
     const configuration = options.configuration ?? 'A4';
-    if (!['A1', 'A2', 'A3', 'A4'].includes(configuration))
-        throw new Error('Expected an Engineering Mode configuration A1–A4.');
+    if (!['A1', 'A2', 'A3', 'A4', 'A5'].includes(configuration))
+        throw new Error('Expected an Engineering Mode configuration A1–A5.');
     const parent = fs.realpathSync(path.dirname(options.runDir));
     const runDir = path.join(parent, path.basename(options.runDir));
     const outputRoot = fs.realpathSync(options.outputRoot);
@@ -252,7 +254,35 @@ async function drive(runDir, environment) {
     }
     const cutoff = (stage) => stage === 'setup' ? state.schedule.read :
         stage === 'hand-in' ? state.schedule.deadline :
-            stage === 'review' || stage === 'fix' || stage === 'solve' || stage === 'done' ? state.schedule.reserve : state.schedule[stage];
+            stage === 'review' || stage === 'fix' || stage === 'solve' || stage === 'alternatives' || stage === 'done' ? state.schedule.reserve : state.schedule[stage];
+    async function alternativeTrigger() {
+        if (state.configuration !== 'A5')
+            return;
+        const facts = await index.evidenceRecords('facts');
+        for (const rule of await index.evidenceRecords('rules')) {
+            const alternative = rule.alternatives;
+            if (alternative && alternative.factIds.every(id => facts.some(fact => fact.id === id && fact.status === 'verified'))) {
+                return { kind: 'ambiguity', ruleId: rule.id, ...alternative };
+            }
+        }
+        const review = index.reviewStatus(root);
+        for (const finding of review.findings.filter(item => !item.resolved && item.severity === 'Blocker')) {
+            const rounds = review.repairs.filter(item => item.findingId === finding.id && ['accepted', 'rejected'].includes(item.status));
+            if (rounds.length >= 2)
+                return { kind: 'conflict', findingId: finding.id, reason: finding.explanation,
+                    interpretations: ['Rework the design to resolve this verified finding: ' + finding.explanation,
+                        'Develop an independent design using a materially different approach to resolve: ' + finding.explanation] };
+        }
+    }
+    async function afterReview(reason) {
+        const trigger = await alternativeTrigger();
+        if (!trigger || state.schedule.reserve - elapsed() < 1000 ||
+            (state.limits.calls ?? Infinity) - state.spend.attempts.length < 2 ||
+            (state.limits.tokens ?? Infinity) - state.spend.tokens < 2 ||
+            (state.limits.usd !== undefined && (state.spend.usd >= state.limits.usd || !state.prices[state.routes.alternatives.alias])))
+            return { to: 'hand-in', reason };
+        return { to: 'alternatives', reason: 'source-backed-' + trigger.kind };
+    }
     async function setup(signal, empty = false) {
         const pending = path.join(runDir, 'setup-pending');
         // This directory is owned by the controller and becomes visible only at publication.
@@ -332,7 +362,7 @@ async function drive(runDir, environment) {
                     } : undefined,
                 };
                 if (stage === 'read' || stage === 'rules') {
-                    const result = await index.runSourceModel(root, stage, options);
+                    const result = await index.runSourceModel(root, stage, options, state.configuration === 'A5');
                     gate();
                     if (result.aborted)
                         throw new StageStop('stage-failed');
@@ -372,13 +402,81 @@ async function drive(runDir, environment) {
                     await environment.syncOutputs?.(index.deliverableFiles(root), signal);
                     return { to: afterDraft, reason: 'improvement-finished' };
                 }
+                if (stage === 'alternatives') {
+                    const trigger = state.alternatives?.trigger ?? await alternativeTrigger();
+                    if (!trigger)
+                        return { to: 'hand-in', reason: 'no-alternative-trigger' };
+                    let comparison = state.alternatives ?? {
+                        trigger, baseline: await index.guard(root, { signal }), candidates: [], selected: 'baseline',
+                    };
+                    if (comparison.pendingPromotion) {
+                        const proposed = comparison.candidates.find(item => item.id === comparison.pendingPromotion);
+                        if (proposed?.files && isDeepStrictEqual(proposed.files, index.deliverableFiles(root))) {
+                            comparison = { ...comparison, selected: proposed.id, pendingPromotion: undefined };
+                            publish({ ...state, alternatives: comparison });
+                        }
+                    }
+                    if (comparison.selected !== 'baseline') {
+                        await environment.syncOutputs?.(index.deliverableFiles(root), signal);
+                        return { to: 'hand-in', reason: 'alternative-compared' };
+                    }
+                    for (const [position, interpretation] of trigger.interpretations.entries()) {
+                        gate();
+                        const id = 'candidate-' + (position + 1);
+                        const prior = comparison.candidates.find(item => item.id === id);
+                        if (prior) {
+                            if (prior.status === 'running') {
+                                comparison = { ...comparison, candidates: comparison.candidates.map(item => item.id === id ? { ...item, status: 'interrupted' } : item) };
+                                publish({ ...state, alternatives: comparison });
+                            }
+                            continue;
+                        }
+                        const folder = path.join(runDir, 'alternatives', id);
+                        const evidence = path.join(folder, 'evidence');
+                        const candidateRoot = path.join(folder, 'output');
+                        comparison = { ...comparison, candidates: [...comparison.candidates, { id, interpretation, status: 'running' }] };
+                        publish({ ...state, alternatives: comparison });
+                        fs.mkdirSync(candidateRoot, { recursive: true });
+                        for (const file of index.deliverableFiles(root)) {
+                            const destination = path.join(candidateRoot, file.path);
+                            fs.mkdirSync(path.dirname(destination), { recursive: true });
+                            fs.copyFileSync(path.join(root, file.path), destination);
+                        }
+                        fs.cpSync(indexDir, evidence, { recursive: true });
+                        const candidateIndex = openEngineer(evidence);
+                        // Candidate writes and source receipts belong to its private workspace.
+                        const result = await candidateIndex.runDeliveryModel(candidateRoot, { ...options, afterTool: undefined,
+                            taskTool: undefined }, true, interpretation);
+                        gate();
+                        const manifest = await index.compareAlternative(candidateRoot, signal);
+                        comparison = { ...comparison, candidates: comparison.candidates.map(item => item.id === id
+                                ? { ...item, status: result.aborted ? 'interrupted' : 'complete', manifest,
+                                    files: candidateIndex.deliverableFiles(candidateRoot) } : item) };
+                        publish({ ...state, alternatives: comparison });
+                    }
+                    const winner = comparison.candidates.find(item => item.status === 'complete' && item.manifest?.status === 'passed');
+                    const unresolvedBlockers = index.reviewStatus(root).findings.some(item => item.severity === 'Blocker' && !item.resolved);
+                    if (comparison.baseline.status !== 'passed' && !unresolvedBlockers && winner &&
+                        comparison.candidates.every(item => item.status === 'complete')) {
+                        const candidateRoot = path.join(runDir, 'alternatives', winner.id, 'output');
+                        comparison = { ...comparison, pendingPromotion: winner.id };
+                        publish({ ...state, alternatives: comparison });
+                        const promoted = await index.promoteAlternative(root, candidateRoot, signal);
+                        comparison = { ...comparison, selected: promoted.status === 'promoted' ? winner.id : 'baseline', pendingPromotion: undefined };
+                        publish({ ...state, alternatives: comparison });
+                        if (promoted.status === 'promoted') {
+                            await environment.syncOutputs?.(index.deliverableFiles(root), signal);
+                        }
+                    }
+                    return { to: 'hand-in', reason: 'alternative-compared' };
+                }
                 const reviewOptions = { ...options, profile: state.profile, declaredModel: binding.modelRef.modelId,
                     now: elapsed, deadline: state.schedule.reserve };
                 if (stage === 'review') {
                     for (let passes = 0; passes < 4; passes++) {
                         const previous = index.reviewStatus(root);
                         if (previous.consecutiveBlockerFree >= 2)
-                            return { to: 'hand-in', reason: 'two-blocker-free' };
+                            return afterReview('two-blocker-free');
                         if (previous.findings.some(item => !item.resolved) &&
                             previous.attempts.length > 0 && state.transitions.at(-1)?.from !== 'fix')
                             return { to: 'fix', reason: 'review-findings' };
@@ -387,22 +485,27 @@ async function drive(runDir, environment) {
                         if (review.findings.some(item => !item.resolved))
                             return { to: 'fix', reason: 'review-findings' };
                         if (review.consecutiveBlockerFree >= 2)
-                            return { to: 'hand-in', reason: 'two-blocker-free' };
+                            return afterReview('two-blocker-free');
                     }
-                    return { to: 'hand-in', reason: 'review-incomplete' };
+                    return afterReview('review-incomplete');
                 }
                 const findings = index.reviewStatus(root).findings.filter(item => !item.resolved);
                 let promoted = false;
                 for (const finding of findings) {
                     gate();
-                    const repair = await index.runFix(root, finding.id, reviewOptions);
+                    let repair = await index.runFix(root, finding.id, reviewOptions);
+                    if (state.configuration === 'A5' && finding.severity === 'Blocker' && repair.status === 'rejected' &&
+                        index.reviewStatus(root).repairs.filter(item => item.findingId === finding.id).length < 2) {
+                        gate();
+                        repair = await index.runFix(root, finding.id, reviewOptions);
+                    }
                     gate();
                     if (repair.status === 'accepted') {
                         await environment.syncOutputs?.(index.deliverableFiles(root), signal);
                         promoted = true;
                     }
                 }
-                return promoted ? { to: 'review', reason: 'repair-promoted' } : { to: 'hand-in', reason: 'findings-open' };
+                return promoted ? { to: 'review', reason: 'repair-promoted' } : afterReview('findings-open');
             });
         }
         catch (error) {
@@ -410,10 +513,14 @@ async function drive(runDir, environment) {
                 throw persistenceError;
             const stop = error instanceof StageStop ? error.reason
                 : error instanceof ProviderBudgetExceededError ? 'budget-exhausted' : 'stage-failed';
-            if (stop === 'stage-failed' && !(error instanceof StageStop || error instanceof RoleExecutionError))
+            if (stop === 'stage-failed' && !(error instanceof StageStop || error instanceof RoleExecutionError) && stage !== 'alternatives')
                 throw error;
-            if (configuration.draft && index && stop !== 'cancelled')
+            if (configuration.draft && index && (stop !== 'cancelled' || stage === 'alternatives'))
                 await index.draftAction(root, { action: 'recover' });
+            if (stage === 'alternatives' && state.alternatives)
+                publish({ ...state, alternatives: {
+                        ...state.alternatives, candidates: state.alternatives.candidates.map(item => item.status === 'running' ? { ...item, status: 'interrupted' } : item),
+                    } });
             const onward = stop === 'deadline' && stage === 'read' ? 'rules'
                 : stop === 'deadline' && stage === 'rules' ? afterRules
                     : stop === 'deadline' && (stage === 'safe-draft' || stage === 'improve') ? afterDraft : 'hand-in';

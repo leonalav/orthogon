@@ -1,0 +1,5 @@
+The facilities checklist permits concurrent setup if staffing permits. The
+staffing handover says to use "a setup crew for both rooms". This could mean
+one shared crew or a crew assigned to each room. The two readings yield a
+sequential plan and a parallel plan. Both meet the timing requirements.
+The source provides no staffing roster or crew count to decide between them.

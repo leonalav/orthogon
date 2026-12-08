@@ -40,11 +40,15 @@ export function createEngineerTools(index: EngineerIndex, { vision, readEvidence
       },
     },
     {
-      name: 'engineer_rule', description: 'Save or amend a stable rule. Record the reason, exact fact IDs, governing clause precedence and usable check method. Safety, code and feasibility are must-pass.',
+      name: 'engineer_rule', description: 'Save or amend a stable rule. Record the reason, exact fact IDs, governing clause precedence and usable check method. Start checkMethod with recalculate, cross-file, geometry, formula, look-up, schedule, schema, or read-through. Safety, code and feasibility are must-pass.',
       properties: { id: { type: 'string' }, requirement: { type: 'string' }, classification: { type: 'string', enum: ['must-pass', 'nice-to-have'] },
         factIds: { type: 'array', items: { type: 'string' } }, checkMethod: { type: 'string' }, reason: { type: 'string' },
         precedence: { type: 'object', properties: { status: { type: 'string', enum: ['resolved', 'unresolved'] }, rationale: { type: 'string' },
-          factIds: { type: 'array', items: { type: 'string' } } }, required: ['status', 'rationale', 'factIds'] } },
+          factIds: { type: 'array', items: { type: 'string' } } }, required: ['status', 'rationale', 'factIds'] },
+        alternatives: { type: 'object', description: 'Only for two materially different source-supported interpretations with no decisive check.',
+          properties: { interpretations: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 2 },
+            reason: { type: 'string' }, factIds: { type: 'array', items: { type: 'string' } } },
+          required: ['interpretations', 'reason', 'factIds'] } },
       required: ['id', 'requirement', 'classification', 'factIds', 'checkMethod', 'reason'],
       run: async (input: Record<string, unknown>, signal?: AbortSignal) => {
         const { id, status, revision } = await index.saveRule(input as unknown as RuleInput, signal);
@@ -69,7 +73,7 @@ export function createEngineerTools(index: EngineerIndex, { vision, readEvidence
       },
     },
     {
-      name: 'engineer_check', description: 'Run a deterministic rule check. Check has id, ruleId, kind (calculation, agreement, formula). Calculation uses operands, target, operation (identity, add, subtract), relation (at-least, at-most, equal) and tolerance {value, unit}. Agreement uses two or more operands and tolerance. Operands are {kind: fact, factId}, {kind: file, path, locator, unit, optional unitLocator}, or {kind: geometry, fileId, entity, query}. Formula uses path, sheet, cell and numeric tolerance. Full evidence is persisted.',
+      name: 'engineer_check', description: 'Run a deterministic rule check. Check has id, ruleId, kind (calculation, agreement, formula, quote, schedule). Calculation uses operands, target, operation (identity, add, subtract), relation (at-least, at-most, equal) and tolerance {value, unit}. Agreement uses two or more operands and tolerance. Operands are {kind: fact, factId}, {kind: file, path, locator, unit, optional unitLocator}, or {kind: geometry, fileId, entity, query}. Formula uses path, sheet, cell and numeric tolerance. Quote uses path, locator, factId. Schedule uses path and any applicable countFact, durationFact, earliestFact, latestFact, staffingFact (IDs from rule facts). Write text schedule rows as JOB | CREW | HH:MM | HH:MM with no pipe-delimited header and a line Staffing assumption: N crews for staffing. Full evidence is persisted.',
       properties: { root: { type: 'string' }, check: { type: 'object' } }, required: ['root', 'check'],
       run: async (input: Record<string, unknown>, signal?: AbortSignal) => {
         const { id, ruleId, status, diagnostic } = await index.check(input.root as string, input.check as CheckInput, signal);
