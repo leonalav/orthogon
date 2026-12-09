@@ -62,9 +62,10 @@ export function createEngineerTools(index: EngineerIndex, { vision, readEvidence
     },
     {
       name: 'engineer_draft',
-      description: 'Write early skeletons and completed deliverables. Checkpoint with an optional nice-to-have calculation objective. Begin, write, remove and finish a staged improvement. Use bounded evidence for saved snapshots and improvement history.',
+      description: 'Write early skeletons and completed deliverables. Supply UTF-8 text for text/source files or base64 data for binaries. Checkpoint with an optional nice-to-have calculation objective. Begin, write, remove and finish a staged improvement. Use bounded evidence for saved snapshots and improvement history.',
       properties: { root: { type: 'string' }, action: { type: 'string', enum: ['write', 'checkpoint', 'begin', 'remove', 'finish', 'recover'] },
-        path: { type: 'string' }, data: { type: 'string', description: 'Base64 file bytes.' }, completion: { type: 'string', enum: ['skeleton', 'complete'] },
+        path: { type: 'string' }, text: { type: 'string', description: 'UTF-8 text content for text/source deliverables (use instead of base64 data).' },
+        data: { type: 'string', description: 'Base64 file bytes for binary deliverables.' }, completion: { type: 'string', enum: ['skeleton', 'complete'] },
         candidate: { type: 'string' }, objective: { type: 'object', properties: { checkId: { type: 'string' }, direction: { type: 'string', enum: ['maximize', 'minimize'] } },
           required: ['checkId', 'direction'] } }, required: ['root', 'action'],
       run: async (input: Record<string, unknown>, signal?: AbortSignal) => {
@@ -106,7 +107,9 @@ export function createEngineerTools(index: EngineerIndex, { vision, readEvidence
     },
     {
       name: 'engineer_render', description: 'Render a local drawing overview or detail crop. Returns its ID and source coordinates.',
-      properties: { fileId: { type: 'string' }, page: { type: 'integer' }, scale: { type: 'number' },
+      properties: { fileId: { type: 'string' },
+        page: { type: 'integer', description: 'Physical 1-based page number for multi-page PDFs only (omit for standalone PNG/image files).' },
+        scale: { type: 'number' },
         box: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 } }, required: ['fileId'],
       run: async (input: Record<string, unknown>) => {
         const { path: _path, ...metadata } = await index.render(input as unknown as RenderRequest);

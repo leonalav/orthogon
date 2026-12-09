@@ -3,7 +3,8 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { LlmRunner } from '../agent.js';
 import type { OrthogonalisConfig } from '../config.js';
-import { ProviderBudgetExceededError, runInjectedProviderAttempt, type ProviderAttemptBudget } from '../llm.js';
+import type { EffortLevel } from '../effort.js';
+import { ProviderBudgetExceededError, ProviderStreamError, runInjectedProviderAttempt, type ProviderAttemptBudget } from '../llm.js';
 import type { ResolvedModelBinding } from '../orchestrator/configGate.js';
 import { withRunLease } from '../orchestrator/runLease.js';
 import { RoleExecutionError } from '../orchestrator/roleRunner.js';
@@ -19,6 +20,7 @@ const defaultTargetMs = 3 * 60 * 60 * 1000;
 const monotonicNow = () => Number(process.hrtime.bigint() / 1_000_000n);
 const stateName = 'controller.json';
 const sourceDirectory = 'evidence';
+const supportsEngineerVision = (modelId: string) => /^(?:gemini-|claude-|(?:z-ai\/)?glm-|gpt-)/i.test(modelId);
 
 export function engineerSchedule({ agentTimeoutSec = null, targetMs = defaultTargetMs }: {
   agentTimeoutSec?: number | null;
@@ -53,12 +55,26 @@ type LabProfile = { kind: 'lab'; defaultBinding: string; stageBindings?: Partial
 type ContestProfile = { kind: 'contest'; binding: string; submissionYaml: string; approvedEndpoint: string };
 type Pricing = { inputPerMtok: number; outputPerMtok: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number;
   inputTokenLimit?: number; source: string };
+export type EngineerModelError = {
+  stage: Stage;
+  kind: 'stage' | 'vision';
+  attempt?: number;
+  maxRetries?: number;
+  waitMs?: number;
+  error: string;
+  retryable?: boolean;
+};
 export type EngineerRunSettings = {
   configuration?: EngineerConfiguration;
   targetMs?: number;
   limits?: { calls?: number; tokens?: number; usd?: number };
   prices?: Record<string, Pricing>;
   evidenceTokens?: number;
+  solveEffort?: EffortLevel;
+  visionEffort?: EffortLevel;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  maxRetryWaitMs?: number;
 };
 type StartOptions = EngineerRunSettings & Omit<SetupOptions, 'runDir' | 'signal' | 'adapters' | 'inputAllowed'> & {
   runDir: string; outputRoot: string; profile: ContestProfile | LabProfile;
@@ -73,6 +89,9 @@ type Environment = {
   prepareInputs?: (signal: AbortSignal) => Promise<NonNullable<SetupOptions['additionalFiles']>>;
   syncOutputs?: (files: ReturnType<EngineerIndex['deliverableFiles']>, signal: AbortSignal) => Promise<void>;
   taskTool?: EngineerSessionOptions['taskTool'];
+  taskTools?: EngineerSessionOptions['taskTools'];
+  onToolError?: (stage: Stage, toolName: string, output: string) => void;
+  onModelError?: (info: EngineerModelError) => void;
   inputAllowed?: SetupOptions['inputAllowed'];
   writeAllowed?: (absolutePath: string) => boolean;
 };
@@ -93,6 +112,8 @@ export type EngineerRunState = {
   profile: 'contest' | 'lab'; routes: Record<ModelStage, Route>;
   schedule: ReturnType<typeof engineerSchedule>; created: number; createdWall: number; elapsedMs: number;
   limits: NonNullable<StartOptions['limits']>; prices: Record<string, Pricing>; evidenceTokens: number;
+  solveEffort?: EffortLevel; visionEffort?: EffortLevel;
+  maxRetries?: number; retryBaseDelayMs?: number; maxRetryWaitMs?: number;
   spend: { attempts: Attempt[]; tokens: number; usd: number };
   transitions: { from: Stage; to: Stage; reason: string; elapsedMs: number }[];
   pendingTransition?: TransitionOutcome;
@@ -183,12 +204,24 @@ export async function startEngineerRun(options: StartOptions, environment: Envir
   }
   const evidenceTokens = options.evidenceTokens ?? 3000;
   if (!Number.isSafeInteger(evidenceTokens) || evidenceTokens < 16) throw new Error('Invalid evidence token limit.');
+  if (options.maxRetries !== undefined && (!Number.isSafeInteger(options.maxRetries) || options.maxRetries < 0))
+    throw new Error('Invalid engineering maxRetries.');
+  if (options.retryBaseDelayMs !== undefined && (!Number.isFinite(options.retryBaseDelayMs) || options.retryBaseDelayMs < 0))
+    throw new Error('Invalid engineering retryBaseDelayMs.');
+  if (options.maxRetryWaitMs !== undefined && (!Number.isFinite(options.maxRetryWaitMs) || options.maxRetryWaitMs < 0))
+    throw new Error('Invalid engineering maxRetryWaitMs.');
   const state: EngineerRunState = {
     version: 1, configuration, stage: 'setup', task: options.task, inputRoot, outputRoot, profile: options.profile.kind,
     routes: resolveRoutes(options.profile, environment.bindings), schedule: engineerSchedule(options),
     created: environment.startedAt ?? (environment.now ?? monotonicNow)(),
     createdWall: (environment.wallNow ?? Date.now)(), elapsedMs: 0,
-    limits, evidenceTokens, prices: options.prices ?? {}, spend: { attempts: [], tokens: 0, usd: 0 }, transitions: [], issues: [],
+    limits, evidenceTokens,
+    ...(options.solveEffort ? { solveEffort: options.solveEffort } : {}),
+    ...(options.visionEffort ? { visionEffort: options.visionEffort } : {}),
+    ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+    ...(options.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: options.retryBaseDelayMs } : {}),
+    ...(options.maxRetryWaitMs !== undefined ? { maxRetryWaitMs: options.maxRetryWaitMs } : {}),
+    prices: options.prices ?? {}, spend: { attempts: [], tokens: 0, usd: 0 }, transitions: [], issues: [],
   };
   fs.mkdirSync(runDir, { mode: 0o700 });
   return withRunLease(runDir, async () => {
@@ -288,7 +321,8 @@ async function drive(runDir: string, environment: Environment) {
       const dollars = limits.usd === undefined ? Infinity : limits.usd - spend.usd - inputCost;
       const byCost = outputRate > 0 ? Math.floor(dollars * 1_000_000 / outputRate) : Infinity;
       const allowance = Math.min(maxOutputTokens, (limits.tokens ?? Infinity) - spend.tokens - input, byCost);
-      if (spend.attempts.length >= (limits.calls ?? Infinity) || input > (price?.inputTokenLimit ?? Infinity) ||
+      const billedAttempts = spend.attempts.filter(a => !(a.status === 'unreported' && a.tokens === 0)).length;
+      if (billedAttempts >= (limits.calls ?? Infinity) || input > (price?.inputTokenLimit ?? Infinity) ||
           (limits.usd !== undefined && !price) || dollars < 0 || allowance < 1) {
         throw new ProviderBudgetExceededError('max_token_budget_exceeded', 'Engineering provider attempt cannot fit the recorded limits.');
       }
@@ -297,7 +331,7 @@ async function drive(runDir: string, environment: Environment) {
       const position = spend.attempts.length;
       publish({ ...state, spend: { attempts: [...spend.attempts, reservation],
         tokens: spend.tokens + reservation.tokens, usd: spend.usd + reservation.usd } });
-      return { maxOutputTokens: allowance, settle: usage => {
+      return { maxOutputTokens: allowance, settle: (usage, meta) => {
         const latest = state.spend;
         if (signal.aborted || latest.attempts[position]?.status !== 'reserved') return;
         const tokens = usage ? usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens + usage.reasoningTokens : 0;
@@ -307,8 +341,10 @@ async function drive(runDir: string, environment: Environment) {
             cacheWritePerMtok: price.cacheWritePerMtok ?? price.inputPerMtok },
           contextWindow: price.inputTokenLimit ?? Number.MAX_SAFE_INTEGER, source: 'override',
         }).costUsd : null;
+        const refundRateLimit = !reported && Boolean(meta?.rateLimited);
         const settled: Attempt = { ...reservation, status: reported ? 'reported' : 'unreported',
-          tokens: reported ? tokens : reservation.tokens, usd: cost ?? reservation.usd, usage };
+          tokens: reported ? tokens : (refundRateLimit ? 0 : reservation.tokens),
+          usd: reported ? (cost ?? reservation.usd) : (refundRateLimit ? 0 : reservation.usd), usage };
         const attempts = [...latest.attempts];
         attempts[position] = settled;
         publish({ ...state, spend: { attempts, tokens: latest.tokens - reservation.tokens + settled.tokens,
@@ -373,6 +409,10 @@ async function drive(runDir: string, environment: Environment) {
       let manifest: Manifest | undefined;
       try {
         if (!index) await setup(undefined, true);
+        if (environment.syncOutputs && !environment.signal?.aborted) {
+          await timebox(() => state.schedule.deadline - elapsed(), environment.signal,
+            signal => environment.syncOutputs!(index!.deliverableFiles(root), signal));
+        }
         manifest = await timebox(() => state.schedule.deadline - elapsed(), undefined,
           signal => index!.guard(root, { signal, issues: state.issues }));
       } catch (error) {
@@ -402,7 +442,12 @@ async function drive(runDir: string, environment: Environment) {
         const options: EngineerSessionOptions = {
           binding, config: environment.config, llmRunner: environment.llmRunner, signal,
           gate, evidenceTokens: state.evidenceTokens, attemptBudget: admitted, pleInference,
+          maxRetries: state.maxRetries, retryBaseDelayMs: state.retryBaseDelayMs, maxRetryWaitMs: state.maxRetryWaitMs,
+          maxSteps: stage === 'solve' || stage === 'safe-draft' ? 28 : undefined,
           taskTool: stage === 'read' || stage === 'safe-draft' || stage === 'solve' ? environment.taskTool : undefined,
+          taskTools: ['read', 'safe-draft', 'improve', 'solve', 'fix'].includes(stage) ? environment.taskTools : undefined,
+          onToolError: environment.onToolError ? (name, output) => environment.onToolError!(stage, name, output) : undefined,
+          onModelError: environment.onModelError ? info => environment.onModelError!({ stage, kind: 'stage', ...info }) : undefined,
           beforeTool: environment.writeAllowed ? (name, input) => {
             if ((name === 'engineer_write_output' || name === 'engineer_fix_write' ||
                 name === 'engineer_draft' && ['write', 'remove'].includes(String(input.action))) &&
@@ -410,11 +455,16 @@ async function drive(runDir: string, environment: Environment) {
               throw new Error('Engineering output is blocked by workspace permissions.');
             }
           } : undefined,
-          vision: pleInference && /^(?:gemini-|claude-)/i.test(binding.modelRef.modelId)
-            ? bindEngineerVision({ modelId: binding.modelRef.modelId, provider: binding.provider, pleInference, attemptBudget: admitted },
+          vision: supportsEngineerVision(binding.modelRef.modelId)
+            ? bindEngineerVision({
+                modelId: binding.modelRef.modelId, provider: binding.provider, pleInference, attemptBudget: admitted,
+                effort: state.visionEffort ?? 'low',
+                maxRetries: state.maxRetries, retryBaseDelayMs: state.retryBaseDelayMs, maxRetryWaitMs: state.maxRetryWaitMs,
+                onRetry: environment.onModelError ? info => environment.onModelError!({ stage, kind: 'vision', ...info, retryable: true }) : undefined,
+              },
               environment.llmRunner && (request => runInjectedProviderAttempt(environment.llmRunner!, request))) : undefined,
           afterTool: (stage === 'safe-draft' || stage === 'solve') && environment.syncOutputs ? async (name, input) => {
-            if (name === 'engineer_write_output' || name === 'engineer_draft' && input.action === 'write' && input.completion === 'complete')
+            if (name === 'engineer_write_output' || (name === 'engineer_draft' && input.action === 'write' && !input.candidate))
               await environment.syncOutputs!(index!.deliverableFiles(root), signal);
           } : undefined,
         };
@@ -425,7 +475,7 @@ async function drive(runDir: string, environment: Environment) {
           return stage === 'read' ? { to: 'rules', reason: 'read-finished' } : { to: afterRules, reason: 'rules-reviewed' };
         }
         if (stage === 'solve') {
-          const result = await index.runDeliveryModel(root, options, configuration.rules);
+          const result = await index.runDeliveryModel(root, options, configuration.rules, undefined, state.solveEffort ?? 'medium');
           gate();
           if (result.aborted) throw new StageStop('stage-failed');
           await environment.syncOutputs?.(index.deliverableFiles(root), signal);
@@ -433,7 +483,7 @@ async function drive(runDir: string, environment: Environment) {
         }
         if (stage === 'safe-draft') {
           const status = await index.draftStatus(root);
-          if (status.certification !== 'current') await index.runDraftModel(root, stage, options);
+          if (status.certification !== 'current') await index.runDraftModel(root, stage, options, state.solveEffort ?? 'medium');
           gate();
           await environment.syncOutputs?.(index.deliverableFiles(root), signal);
           const manifest = await index.guard(root, { signal });
@@ -449,7 +499,7 @@ async function drive(runDir: string, environment: Environment) {
           return { to: afterDraft, reason };
         }
         if (stage === 'improve') {
-          await index.runDraftModel(root, stage, options);
+          await index.runDraftModel(root, stage, options, state.solveEffort ?? 'medium');
           gate();
           await index.draftAction(root, { action: 'recover' }, signal);
           await environment.syncOutputs?.(index.deliverableFiles(root), signal);
@@ -499,7 +549,7 @@ async function drive(runDir: string, environment: Environment) {
             const candidateIndex = openEngineer(evidence);
             // Candidate writes and source receipts belong to its private workspace.
             const result = await candidateIndex.runDeliveryModel(candidateRoot, { ...options, afterTool: undefined,
-              taskTool: undefined }, true, interpretation);
+              taskTool: undefined }, true, interpretation, state.solveEffort ?? 'medium');
             gate();
             const manifest = await index.compareAlternative(candidateRoot, signal);
             comparison = { ...comparison, candidates: comparison.candidates.map(item => item.id === id
@@ -526,6 +576,7 @@ async function drive(runDir: string, environment: Environment) {
         const reviewOptions = { ...options, profile: state.profile, declaredModel: binding.modelRef.modelId,
           now: elapsed, deadline: state.schedule.reserve };
         if (stage === 'review') {
+          if (!index.deliverableFiles(root).length) return afterReview('no-deliverables');
           for (let passes = 0; passes < 4; passes++) {
             const previous = index.reviewStatus(root);
             if (previous.consecutiveBlockerFree >= 2) return afterReview('two-blocker-free');
@@ -559,6 +610,14 @@ async function drive(runDir: string, environment: Environment) {
       });
     } catch (error) {
       if (persistenceError) throw persistenceError;
+      if (error instanceof ProviderBudgetExceededError || error instanceof ProviderStreamError) {
+        environment.onModelError?.({
+          stage,
+          kind: 'stage',
+          error: error.message,
+          retryable: error instanceof ProviderStreamError ? error.retryable : false,
+        });
+      }
       const stop = error instanceof StageStop ? error.reason
         : error instanceof ProviderBudgetExceededError ? 'budget-exhausted' : 'stage-failed';
       if (stop === 'stage-failed' && !(error instanceof StageStop || error instanceof RoleExecutionError) && stage !== 'alternatives') throw error;

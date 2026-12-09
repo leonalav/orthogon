@@ -25,11 +25,16 @@ test('PLE Lab admits only the declared OpenAI-compatible model and endpoint', as
   assert.throws(() => startPleServer({ ...options, localModel: { ...options.localModel, approvedEndpoint: 'https://other.invalid/v1' } }),
     /approved endpoint/);
   let admitted = false;
+  const contents = 'print("fixture output")\n';
   const server = startPleServer({ ...options, llmRunner: async request => {
     assert.equal(request.modelId, model);
     assert.match(request.messages[0].content, /^Complete the deliverables/);
     admitted = true;
-    return { text: 'Ready', thinking: '', stopReason: 'end_turn', toolCalls: [],
+    const args = { path: 'output/solve.py', data: Buffer.from(contents).toString('base64') };
+    const toolCalls = request.messages.some(message => message.role === 'tool') ? [] : [{
+      id: 'write', name: 'engineer_write_output', arguments: args, rawArguments: JSON.stringify(args),
+    }];
+    return { text: 'Ready', thinking: '', stopReason: toolCalls.length ? 'tool_use' : 'end_turn', toolCalls,
       usage: { inputTokens: 10, outputTokens: 1, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false } };
   } });
   t.after(() => { for (const socket of server.clients) socket.terminate(); server.close(); });
@@ -38,15 +43,25 @@ test('PLE Lab admits only the declared OpenAI-compatible model and endpoint', as
   assert.ok(address && typeof address !== 'string');
   const socket = new WebSocket('ws://127.0.0.1:' + address.port);
   await once(socket, 'open');
+  const writes: [string, string][] = [];
   const terminal = new Promise<string>(resolve => socket.on('message', bytes => {
     const frame = JSON.parse(bytes.toString());
-    if (frame.type === 'exec') socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0, output: '' }));
+    if (frame.type === 'exec') socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0,
+      output: '/app/project/output/solve.py\0' }));
+    if (frame.type === 'write_file') {
+      const data = Buffer.from(frame.content_b64, 'base64');
+      writes.push([frame.path, data.toString('utf8')]);
+      socket.send(JSON.stringify({ type: 'result', id: frame.id, ok: true, size: data.length }));
+    }
+    if (frame.type === 'read_file') socket.send(JSON.stringify({ type: 'result', id: frame.id, ok: false }));
     if (frame.type === 'done' || frame.type === 'error') resolve(frame.type);
   }));
-  socket.send(JSON.stringify({ type: 'task', protocol: 1, session: 'lab-fixture', instruction: 'Required output: /app/Memo.txt',
-    workdir: '/app', limits: { agent_timeout_sec: 20 }, mcp_servers: [] }));
+  socket.send(JSON.stringify({ type: 'task', protocol: 1, session: 'lab-fixture',
+    instruction: '# Task\n## Expected output\nOne Python script at `output/solve.py` that generates `output/model.ifc`.',
+    workdir: '/app/project', limits: { agent_timeout_sec: 20 }, mcp_servers: [] }));
   assert.equal(await terminal, 'done');
   assert.equal(admitted, true);
+  assert.deepEqual(writes, [['/app/project/output/solve.py', contents]]);
 });
 
 test('PLE sessions correlate interleaved replies, use the advertised MCP relay and cancel after a committed grader file', { timeout: 15000 }, async t => {
@@ -180,4 +195,234 @@ test('PLE sessions correlate interleaved replies, use the advertised MCP relay a
   assert.equal(alpha.stop, 'cancelled');
   assert.equal(alpha.stage, 'done');
   assert.ok(alpha.issues.includes('Interrupted stage: safe-draft'));
+});
+
+test('PLE Lab supports UTF-8 text writes, engineer_task_exec in workdir, skeleton timeout sync, and safe diagnostic stderr logs', { timeout: 15000 }, async t => {
+  const { startPleServer } = await import('../src/core/engineer/ple.js');
+  const directory = workspace(t);
+  const manifest = path.join(directory, 'submission.yaml');
+  const model = 'z-ai/glm-5.3-flash';
+  const baseUrl = 'https://fixture.invalid/v1';
+  const secretKey = 'super-secret-nvidia-key-do-not-log';
+  fs.writeFileSync(manifest, 'model_api: openai-compatible/' + model + '\nmodel_base_url: ' + baseUrl + '\n');
+  const stderrLines: string[] = [];
+  t.mock.method(process.stderr, 'write', (chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  });
+
+  const scriptText = 'import sys\nprint("ok")\n';
+  const execCommands: { command: string; timeout_sec: number }[] = [];
+  const server = startPleServer({
+    port: 0, host: '127.0.0.1', runsRoot: directory, submissionYaml: manifest,
+    localModel: { api: 'openai-compatible/' + model, approvedEndpoint: baseUrl },
+    settings: { configuration: 'A1' as const },
+    binding: { alias: 'fixture', modelRef: { key: 'fixture::' + model, providerId: 'fixture', providerName: 'Fixture', modelId: model },
+      provider: { id: 'fixture', name: 'Fixture', kind: 'custom' as const, selectedModels: [model], apiKey: secretKey, baseUrl } },
+    llmRunner: async request => {
+      const toolMsgs = request.messages.filter(m => m.role === 'tool');
+      if (toolMsgs.length === 0) {
+        return {
+          text: '', thinking: '', stopReason: 'tool_use',
+          toolCalls: [{ id: 'w1', name: 'engineer_write_output',
+            arguments: { path: 'output/solve.py', text: scriptText },
+            rawArguments: JSON.stringify({ path: 'output/solve.py', text: scriptText }) }],
+          usage: { inputTokens: 10, outputTokens: 5, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false },
+        };
+      }
+      if (toolMsgs.length === 1) {
+        return {
+          text: '', thinking: '', stopReason: 'tool_use',
+          toolCalls: [{ id: 'e1', name: 'engineer_task_exec',
+            arguments: { command: 'python3 output/solve.py', timeout_sec: 999 },
+            rawArguments: JSON.stringify({ command: 'python3 output/solve.py', timeout_sec: 999 }) }],
+          usage: { inputTokens: 12, outputTokens: 5, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false },
+        };
+      }
+      const execOut = JSON.parse(toolMsgs[1].content);
+      assert.equal(JSON.parse(execOut.items[0].text).exit_code, 0);
+      assert.equal(JSON.parse(execOut.items[0].text).output, 'ok\n');
+      return {
+        text: 'Done', thinking: '', stopReason: 'end_turn', toolCalls: [],
+        usage: { inputTokens: 15, outputTokens: 2, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false },
+      };
+    },
+  });
+  t.after(() => { for (const socket of server.clients) socket.terminate(); server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const socket = new WebSocket('ws://127.0.0.1:' + address.port);
+  await once(socket, 'open');
+  const writes: [string, string][] = [];
+  const terminal = new Promise<string>(resolve => socket.on('message', bytes => {
+    const frame = JSON.parse(bytes.toString());
+    if (frame.type === 'exec') {
+      if (frame.command.startsWith('find ')) {
+        socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0, output: '' }));
+      } else {
+        execCommands.push({ command: frame.command, timeout_sec: frame.timeout_sec });
+        socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0, output: 'ok\n', truncated: false, timed_out: false }));
+      }
+    }
+    if (frame.type === 'write_file') {
+      const data = Buffer.from(frame.content_b64, 'base64');
+      writes.push([frame.path, data.toString('utf8')]);
+      socket.send(JSON.stringify({ type: 'result', id: frame.id, ok: true, size: data.length }));
+    }
+    if (frame.type === 'done' || frame.type === 'error') resolve(frame.type);
+  }));
+  socket.send(JSON.stringify({
+    type: 'task', protocol: 1, session: 'lab-exec',
+    instruction: '# Task\n## Expected output\nOne Python script at `output/solve.py`.',
+    workdir: '/app/project', limits: { agent_timeout_sec: 30 }, mcp_servers: [],
+  }));
+  assert.equal(await terminal, 'done');
+  assert.deepEqual(writes, [['/app/project/output/solve.py', scriptText]]);
+  assert.equal(execCommands.length, 1);
+  assert.equal(execCommands[0].command, "cd '/app/project' && python3 output/solve.py");
+  assert.equal(execCommands[0].timeout_sec, 300);
+
+  const diagText = stderrLines.join('');
+  assert.match(diagText, /\[ple-diag\]/);
+  assert.match(diagText, /"event":"task_start"/);
+  assert.match(diagText, /"event":"transition"/);
+  assert.match(diagText, /"event":"run_done"/);
+  assert.doesNotMatch(diagText, new RegExp(secretKey));
+  assert.doesNotMatch(diagText, new RegExp(Buffer.from(scriptText).toString('base64')));
+});
+
+test('PLE syncs safe-draft skeleton writes to task container when safe-draft times out before completion', { timeout: 15000 }, async t => {
+  const { startPleServer } = await import('../src/core/engineer/ple.js');
+  const directory = workspace(t);
+  const manifest = path.join(directory, 'submission.yaml');
+  fs.writeFileSync(manifest, 'model_api: google-cloud/gemini-4-argon\n');
+  const skeleton = 'print("skeleton")\n';
+  let abortSafeDraft!: () => void;
+  const server = startPleServer({
+    port: 0, host: '127.0.0.1', runsRoot: directory, submissionYaml: manifest,
+    settings: { configuration: 'A3' as const, targetMs: 3000 },
+    binding: { alias: 'fixture', modelRef: { key: 'fixture::gemini-4-argon', providerId: 'fixture', providerName: 'Fixture', modelId: 'gemini-4-argon' },
+      provider: { id: 'fixture', name: 'Fixture', kind: 'custom' as const, selectedModels: ['gemini-4-argon'], apiKey: 'test-only', baseUrl: 'https://fixture.invalid/v1' } },
+    llmRunner: async request => {
+      const stage = request.messages[0].content;
+      const toolMsgs = request.messages.filter(m => m.role === 'tool');
+      if (stage.startsWith('Safe draft.')) {
+        if (!toolMsgs.length) {
+          return {
+            text: '', thinking: '', stopReason: 'tool_use',
+            toolCalls: [{ id: 's1', name: 'engineer_draft',
+              arguments: { action: 'write', path: 'output/solve.py', completion: 'skeleton', text: skeleton },
+              rawArguments: JSON.stringify({ action: 'write', path: 'output/solve.py', completion: 'skeleton', text: skeleton }) }],
+            usage: { inputTokens: 10, outputTokens: 2, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false },
+          };
+        }
+        await new Promise<void>(resolve => {
+          abortSafeDraft = resolve;
+          request.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      }
+      return { text: 'Ready', thinking: '', stopReason: 'end_turn', toolCalls: [],
+        usage: { inputTokens: 10, outputTokens: 1, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, isEstimated: false } };
+    },
+  });
+  t.after(() => { abortSafeDraft?.(); for (const socket of server.clients) socket.terminate(); server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const socket = new WebSocket('ws://127.0.0.1:' + address.port);
+  await once(socket, 'open');
+  const writes: [string, string][] = [];
+  const terminal = new Promise<string>(resolve => socket.on('message', bytes => {
+    const frame = JSON.parse(bytes.toString());
+    if (frame.type === 'exec') socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0, output: '' }));
+    if (frame.type === 'write_file') {
+      const data = Buffer.from(frame.content_b64, 'base64');
+      writes.push([frame.path, data.toString('utf8')]);
+      socket.send(JSON.stringify({ type: 'result', id: frame.id, ok: true, size: data.length }));
+    }
+    if (frame.type === 'done' || frame.type === 'error') resolve(frame.type);
+  }));
+  socket.send(JSON.stringify({
+    type: 'task', protocol: 1, session: 'skeleton-sync',
+    instruction: '# Task\n## Expected output\nOne Python script at `output/solve.py`.',
+    workdir: '/app/project', limits: { agent_timeout_sec: 4 }, mcp_servers: [],
+  }));
+  assert.equal(await terminal, 'done');
+  assert.ok(writes.some(([p, c]) => p === '/app/project/output/solve.py' && c === skeleton));
+});
+
+test('PLE emits [ple-diag] model_error telemetry to stderr when model calls hit retryable HTTP 429', { timeout: 15000 }, async t => {
+  const { startPleServer } = await import('../src/core/engineer/ple.js');
+  const directory = workspace(t);
+  const manifest = path.join(directory, 'submission.yaml');
+  const model = 'gpt-6.1-terra';
+  const baseUrl = 'https://fixture.invalid/v1';
+  const secretKey = 'super-secret-terra-key-do-not-log';
+  fs.writeFileSync(manifest, 'model_api: openai-compatible/' + model + '\nmodel_base_url: ' + baseUrl + '\n');
+  const stderrLines: string[] = [];
+  t.mock.method(process.stderr, 'write', (chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  });
+
+  let fetchCalls = 0;
+  const scriptText = 'print("ok")\n';
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return new Response(JSON.stringify({ error: { message: 'Upstream rate limit exceeded' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '0' },
+      });
+    }
+    const req = JSON.parse(init.body as string);
+    const toolMsgs = req.messages.filter((m: any) => m.role === 'tool');
+    if (toolMsgs.length === 0) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'w1', type: 'function', function: { name: 'engineer_write_output', arguments: JSON.stringify({ path: 'output/solve.py', text: scriptText }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 15, completion_tokens: 2 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+
+  const server = startPleServer({
+    port: 0, host: '127.0.0.1', runsRoot: directory, submissionYaml: manifest,
+    localModel: { api: 'openai-compatible/' + model, approvedEndpoint: baseUrl },
+    settings: { configuration: 'A1' as const, maxRetries: 500, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000 },
+    binding: { alias: 'fixture', modelRef: { key: 'fixture::' + model, providerId: 'fixture', providerName: 'Fixture', modelId: model },
+      provider: { id: 'fixture', name: 'Fixture', kind: 'custom' as const, selectedModels: [model], apiKey: secretKey, baseUrl } },
+  });
+  t.after(() => { for (const socket of server.clients) socket.terminate(); server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const socket = new WebSocket('ws://127.0.0.1:' + address.port);
+  await once(socket, 'open');
+  const terminal = new Promise<string>(resolve => socket.on('message', bytes => {
+    const frame = JSON.parse(bytes.toString());
+    if (frame.type === 'exec') socket.send(JSON.stringify({ type: 'result', id: frame.id, exit_code: 0, output: '' }));
+    if (frame.type === 'write_file') {
+      const data = Buffer.from(frame.content_b64, 'base64');
+      socket.send(JSON.stringify({ type: 'result', id: frame.id, ok: true, size: data.length }));
+    }
+    if (frame.type === 'done' || frame.type === 'error') resolve(frame.type);
+  }));
+  socket.send(JSON.stringify({
+    type: 'task', protocol: 1, session: 'model-error-diag',
+    instruction: '# Task\n## Expected output\nOne Python script at `output/solve.py`.',
+    workdir: '/app/project', limits: { agent_timeout_sec: 30 }, mcp_servers: [],
+  }));
+  assert.equal(await terminal, 'done');
+  assert.equal(fetchCalls, 3);
+  const diagText = stderrLines.join('');
+  assert.match(diagText, /"event":"model_error"/);
+  assert.match(diagText, /"kind":"stage"/);
+  assert.match(diagText, /"maxRetries":500/);
+  assert.match(diagText, /rate limit/i);
+  assert.doesNotMatch(diagText, new RegExp(secretKey));
 });

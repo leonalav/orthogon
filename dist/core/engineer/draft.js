@@ -7,7 +7,7 @@ import { writeFileAtomicSync } from '../orchestrator/stateStore.js';
 import { outputContract } from './handIn.js';
 import { validateOutput } from './outputs.js';
 import { sha256 } from './pagination.js';
-export const SAFE_DRAFT_PROMPT = 'Safe draft. Use engineer_draft write to put a valid skeleton at every required path early. Then fill every deliverable and write each completed file immediately. Run engineer_check for each applicable rule using its exact ID and verified facts. For schedule checks use JOB | CREW | HH:MM | HH:MM rows, no pipe-delimited header, and Staffing assumption: N crews. Inspect the result of each check, correct unresolved definitions or failing outputs, then checkpoint the draft. Inspect outstanding failures before improving.';
+export const SAFE_DRAFT_PROMPT = 'Safe draft. Use engineer_draft write to put a valid skeleton at every required path early (use text for UTF-8 text/code deliverables such as .py, .md, .json, or .txt, and base64 data for binary deliverables). Then fill every deliverable and write each completed file immediately. When engineer_task_exec is available, run and validate generated scripts in the task working directory (e.g. python3 output/solution.py) before finalizing. Run engineer_check for each applicable rule using its exact ID and verified facts. For schedule checks use JOB | CREW | HH:MM | HH:MM rows, no pipe-delimited header, and Staffing assumption: N crews. Inspect the result of each check, correct unresolved definitions or failing outputs, then checkpoint the draft. Inspect outstanding failures before improving.';
 export const IMPROVE_PROMPT = 'Improve. Make a small change tied to the declared objective. Open a candidate, write only its changed deliverables, and finish it to check and publish the result. Read the improvement evidence before making another change.';
 export const draftEvidenceKinds = ['snapshots', 'improvements', 'objectives'];
 function relative(name) {
@@ -63,6 +63,21 @@ function atomicBytes(file, bytes, temporary = transferPath(file, randomUUID())) 
             fs.rmSync(temporary, { force: true });
     }
 }
+function decodeDeliverableBytes(input) {
+    const hasText = typeof input.text === 'string';
+    const hasData = typeof input.data === 'string';
+    if (hasText && hasData)
+        throw new Error('Supply either text or base64 data.');
+    if (hasText)
+        return Buffer.from(input.text, 'utf8');
+    if (!hasData)
+        throw new Error('Supply UTF-8 text or base64 deliverable bytes.');
+    const data = input.data;
+    const bytes = Buffer.from(data, 'base64');
+    if (bytes.toString('base64') !== data)
+        throw new Error('Invalid base64 deliverable.');
+    return bytes;
+}
 export class EngineerDraft {
     runDir;
     index;
@@ -90,16 +105,12 @@ export class EngineerDraft {
     selected(name) {
         return this.scope().some(item => item.directory ? name.startsWith(item.name + '/') : name === item.name);
     }
-    async writeDeliverable(root, requestedPath, data, signal) {
+    async writeDeliverable(root, requestedPath, payload, signal) {
         return withRunLease(this.runDir, async () => {
             const name = relative(requestedPath);
             if (!this.selected(name))
                 throw new Error('Path falls outside the output contract.');
-            if (typeof data !== 'string')
-                throw new Error('Base64 deliverable bytes required.');
-            const bytes = Buffer.from(data, 'base64');
-            if (bytes.toString('base64') !== data)
-                throw new Error('Invalid base64 deliverable.');
+            const bytes = decodeDeliverableBytes(typeof payload === 'string' ? { data: payload } : payload);
             signal?.throwIfAborted();
             atomicBytes(location(fs.realpathSync(root), name, true), bytes);
             return sha256(bytes);
@@ -290,11 +301,7 @@ export class EngineerDraft {
                     throw new Error('Candidate does not match the pending improvement.');
                 if (!attempt && state.active)
                     throw new Error('Open an improvement before editing verified files.');
-                if (typeof action.data !== 'string')
-                    throw new Error('Base64 deliverable bytes required.');
-                const bytes = Buffer.from(action.data, 'base64');
-                if (bytes.toString('base64') !== action.data)
-                    throw new Error('Invalid base64 deliverable.');
+                const bytes = decodeDeliverableBytes(action);
                 const contract = outputContract(this.index.handIn);
                 const validation = await validateOutput(name, bytes, this.parse, name.toLowerCase().endsWith('.zip') ? contract.members.map(member => member.value) : []);
                 if (validation.status !== 'passed')

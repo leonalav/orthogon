@@ -136,13 +136,18 @@ export class RunEvidence {
         if (merged.length) covered.push({ record, locator: source.locator, ranges: merged });
       }
       const failed = file.diagnostics;
+      const records = this.records(file.id);
       const regions = sweeps.find(sweep => sweep.fileId === file.id)?.regions ??
         (file.image ? [{ status: 'unresolved', locator: { box: [0, 0, file.image.width, file.image.height] } }]
           : (file.pages ?? []).filter(page => page.needsVisualInspection).map(page => ({ status: 'unresolved', locator: { page: page.page } })));
       const visual = await Promise.all(regions.map(async region => ('evidenceId' in region && typeof region.evidenceId === 'string')
         ? { ...region, status: await this.visual(region.evidenceId).then(result => result.status, () => 'unresolved') } : region));
+      const ocrBinaryOnly = Boolean(file.image) && file.status === 'partial' && failed.length > 0 &&
+        failed.every(item => /Install Tesseract/i.test(item.message)) &&
+        visual.length > 0 && visual.every(region => region.status === 'corroborated') &&
+        unread.every(item => records[item.record]?.kind === 'diagnostic');
       return { id: file.id, ...selection, sha256: file.sha256, unread, covered, failed, visual,
-        status: !unread.length && file.status === 'extracted' && !failed.length && visual.every(region => region.status === 'corroborated')
+        status: ((!unread.length && file.status === 'extracted' && !failed.length && visual.every(region => region.status === 'corroborated')) || ocrBinaryOnly)
           ? 'complete' : 'incomplete' };
     }));
   }

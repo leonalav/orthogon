@@ -204,6 +204,63 @@ function taskTool(channel, servers) {
         },
     };
 }
+function logPle(event, data) {
+    try {
+        process.stderr.write(`[ple-diag] ${JSON.stringify({ event, ...data })}\n`);
+    }
+    catch { /* ignore stderr write failures */ }
+}
+function taskExecTool(channel, task) {
+    return {
+        name: 'engineer_task_exec',
+        description: 'Run a shell command inside the task container working directory to test or validate deliverables.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                command: { type: 'string', description: 'Shell command to execute in the task working directory.' },
+                timeout_sec: { type: 'integer', minimum: 1, maximum: 300, description: 'Command timeout in seconds (1-300, default 120).' },
+                continuation: { type: 'string' },
+                budget: { type: 'integer', minimum: 16 },
+            },
+            required: ['command'],
+            additionalProperties: false,
+        },
+        activityKind: 'run',
+        isReadOnly: () => false,
+        isConcurrencySafe: () => false,
+        execute: async (input, context) => {
+            try {
+                if (!safeText(input.command))
+                    throw new Error('Provide a non-empty command string.');
+                const rawTimeout = typeof input.timeout_sec === 'number' && Number.isFinite(input.timeout_sec) ? Math.trunc(input.timeout_sec) : 120;
+                const timeout_sec = Math.max(1, Math.min(300, rawTimeout));
+                const reply = await channel.request({
+                    type: 'exec',
+                    command: 'cd ' + shellQuote(task.workdir) + ' && ' + input.command,
+                    timeout_sec,
+                }, context.signal);
+                const body = JSON.stringify({
+                    exit_code: reply.exit_code,
+                    output: String(reply.output ?? ''),
+                    truncated: Boolean(reply.truncated),
+                    timed_out: Boolean(reply.timed_out),
+                });
+                return {
+                    output: paginate([{ fileId: 'exec', recordIndex: 0, record: { kind: 'text', text: body }, start: 0, end: body.length }], sha256(body).slice(0, 24), input.continuation, input.budget),
+                    activityTitle: 'Task command',
+                    skipOutputTruncation: true,
+                };
+            }
+            catch (error) {
+                return {
+                    output: JSON.stringify({ error: error instanceof Error ? error.message : 'Task command failed.' }),
+                    activityTitle: 'Task command',
+                    isError: true,
+                };
+            }
+        },
+    };
+}
 function delivers(task) {
     const paths = outputContract(captureHandIn(task.instruction)).paths;
     return (name) => {
@@ -268,15 +325,32 @@ export function startPleServer(options) {
             admitted = true;
             // Record receipt before local filesystem setup so resuming or staging never gains time.
             const received = process.hrtime.bigint();
-            void run(task, received).catch(() => channel.finish({ type: 'error', message: 'Engineering run stopped before Hand-in. ' + summary() }));
+            void run(task, received).catch(error => {
+                logPle('run_error', {
+                    message: error instanceof Error ? error.message : String(error),
+                    written: [...written.keys()].sort(),
+                });
+                channel.finish({ type: 'error', message: 'Engineering run stopped before Hand-in. ' + summary() });
+            });
         });
         async function run(task, received) {
             const job = path.join(options.runsRoot, randomUUID());
             const outputRoot = path.join(job, 'output');
             const runDir = path.join(job, 'run');
             await fs.mkdir(outputRoot, { recursive: true, mode: 0o700 });
+            const contract = outputContract(captureHandIn(task.instruction));
+            logPle('task_start', {
+                workdir: task.workdir,
+                timeoutSec: task.agentTimeoutSec,
+                model: options.binding.modelRef.modelId,
+                configuration: options.settings?.configuration ?? 'A4',
+                profile: options.localModel ? 'lab' : 'contest',
+                contractPaths: contract.paths,
+                contractConflicts: contract.conflicts,
+            });
             const locate = delivers(task);
             const acknowledged = new Set();
+            let loggedTransitions = 0;
             const exec = async (command, signal) => {
                 const result = await channel.request({ type: 'exec', command, timeout_sec: 30 }, signal);
                 if (result.exit_code !== 0 || result.truncated || result.timed_out)
@@ -351,17 +425,49 @@ export function startPleServer(options) {
                         }
                 },
                 taskTool: taskTool(channel, task.servers),
-                onChange: state => state.spend.attempts.forEach((attempt, index) => {
-                    if (!attempt.usage || acknowledged.has(index))
-                        return;
-                    acknowledged.add(index);
-                    channel.send({ type: 'usage', model: attempt.model, input_tokens: attempt.usage.inputTokens,
-                        output_tokens: attempt.usage.outputTokens + attempt.usage.reasoningTokens,
-                        cache_read_tokens: attempt.usage.cacheReadTokens, cache_write_tokens: attempt.usage.cacheWriteTokens });
-                }),
+                taskTools: [taskExecTool(channel, task)],
+                onToolError: (stage, toolName, output) => {
+                    logPle('tool_error', { stage, toolName, error: output.slice(0, 200) });
+                },
+                onModelError: info => {
+                    logPle('model_error', {
+                        stage: info.stage,
+                        kind: info.kind,
+                        ...(info.attempt !== undefined ? { attempt: info.attempt } : {}),
+                        ...(info.maxRetries !== undefined ? { maxRetries: info.maxRetries } : {}),
+                        ...(info.waitMs !== undefined ? { waitMs: info.waitMs } : {}),
+                        ...(info.retryable !== undefined ? { retryable: info.retryable } : {}),
+                        error: info.error.replace(/\s+/g, ' ').trim().slice(0, 300),
+                    });
+                },
+                onChange: state => {
+                    while (loggedTransitions < state.transitions.length) {
+                        const tr = state.transitions[loggedTransitions++];
+                        logPle('transition', { from: tr.from, to: tr.to, reason: tr.reason, elapsedMs: tr.elapsedMs });
+                    }
+                    state.spend.attempts.forEach((attempt, index) => {
+                        if (!attempt.usage || acknowledged.has(index))
+                            return;
+                        acknowledged.add(index);
+                        channel.send({ type: 'usage', model: attempt.model, input_tokens: attempt.usage.inputTokens,
+                            output_tokens: attempt.usage.outputTokens + attempt.usage.reasoningTokens,
+                            cache_read_tokens: attempt.usage.cacheReadTokens, cache_write_tokens: attempt.usage.cacheWriteTokens });
+                    });
+                },
             });
             const elapsed = Number((process.hrtime.bigint() - received) / 1000000n);
             const failures = result.manifest?.failures.length ?? result.issues.length;
+            logPle('run_done', {
+                elapsedMs: elapsed,
+                stop: result.stop ?? null,
+                issues: result.issues,
+                written: [...written.keys()].sort(),
+                attempts: result.spend.attempts.length,
+                tokens: result.spend.tokens,
+                manifestStatus: result.manifest?.status ?? null,
+                manifestFailures: result.manifest?.failures ?? [],
+                outputs: result.manifest?.outputs.map(o => ({ path: o.path, status: o.status, diagnostic: o.diagnostic })) ?? [],
+            });
             const finalPath = '/final_message.md';
             const final = written.has(finalPath) ? await fs.readFile(path.join(outputRoot, 'final_message.md'), 'utf8') : '';
             channel.finish({ type: 'done', final_message: (final.slice(0, 20_000) + '\n' + summary() +

@@ -296,18 +296,24 @@ export class EngineerIndex {
     reviewReadTools(evidence) {
         return createEngineerTools(this, { readEvidence: evidence }).filter(tool => ['engineer_map', 'engineer_search', 'engineer_geometry', 'engineer_read'].includes(tool.name));
     }
-    runDeliveryModel(root, options, hasRules, alternative) {
+    runDeliveryModel(root, options, hasRules, alternative, requestedEffort = 'medium') {
         const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => !['engineer_governing', 'engineer_rule', 'engineer_fact', 'engineer_draft', 'engineer_check', 'engineer_guard'].includes(tool.name) &&
             (hasRules || tool.name !== 'engineer_evidence'));
         tools.push({
             name: 'engineer_write_output',
-            description: 'Write the completed deliverable at its exact required path using base64 bytes.',
-            inputSchema: { type: 'object', properties: { path: { type: 'string' }, data: { type: 'string' } },
-                required: ['path', 'data'], additionalProperties: false },
+            description: 'Write the completed deliverable at its exact required path using UTF-8 text (for text/code files) or base64 data (for binaries).',
+            inputSchema: { type: 'object', properties: {
+                    path: { type: 'string' },
+                    text: { type: 'string', description: 'UTF-8 text content for text/source deliverables (use instead of base64 data).' },
+                    data: { type: 'string', description: 'Base64 file bytes for binary deliverables.' },
+                }, required: ['path'], additionalProperties: false },
             activityKind: 'edit', isReadOnly: () => false, isConcurrencySafe: () => false,
             execute: async (input, context) => {
                 try {
-                    const sha256 = await this.draft.writeDeliverable(root, input.path, input.data, context.signal);
+                    const sha256 = await this.draft.writeDeliverable(root, input.path, {
+                        data: input.data,
+                        text: input.text,
+                    }, context.signal);
                     return { output: JSON.stringify({ sha256 }), activityTitle: 'Write deliverable' };
                 }
                 catch (error) {
@@ -315,17 +321,17 @@ export class EngineerIndex {
                 }
             },
         });
-        const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
+        const effort = reconcileEffort(requestedEffort, getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
         const prompt = alternative ? 'Try alternatives. Independently produce a complete deliverable using this approach: ' + alternative +
             '\nUse the same current rules and exact grader paths. Read engineer_evidence with kind checks before writing. Preserve the format required by those check definitions. For schedule checks write JOB | CREW | HH:MM | HH:MM rows with no pipe-delimited header and a line Staffing assumption: N crews. Write each completed output. Preserve any remaining uncertainty.'
-            : 'Complete the deliverables. Read the deciding sources and write the completed files to the exact required paths.';
+            : 'Complete the deliverables. Inspect the deciding sources (for PNG drawings, use engineer_sweep or engineer_render + engineer_inspect), write each required file early using UTF-8 text for code/text deliverables (or base64 data for binaries), and when engineer_task_exec is available, inspect existing stubs/packages and run/validate generated scripts in the task working directory before finalizing.';
         return runEngineerSession(this, root, prompt + (hasRules ? ' Read the recorded Rules list before producing outputs.' : ''), bindOutputRoot(tools, root), 'executor', effort, options);
     }
-    runDraftModel(root, stage, options) {
+    runDraftModel(root, stage, options, requestedEffort = 'medium') {
         const tools = createEngineerTools(this, { vision: options.vision }).filter(tool => stage === 'safe-draft'
             ? !['engineer_governing', 'engineer_rule', 'engineer_fact'].includes(tool.name)
             : !['engineer_governing', 'engineer_rule', 'engineer_fact', 'engineer_check', 'engineer_guard'].includes(tool.name));
-        const effort = reconcileEffort('medium', getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
+        const effort = reconcileEffort(requestedEffort, getSupportedEfforts(options.binding.provider.kind, options.binding.modelRef.modelId));
         return runEngineerSession(this, root, stage === 'safe-draft' ? SAFE_DRAFT_PROMPT : IMPROVE_PROMPT, bindOutputRoot(tools, root), 'executor', effort, options);
     }
     runSourceModel(root, stage, options, alternatives = false) {

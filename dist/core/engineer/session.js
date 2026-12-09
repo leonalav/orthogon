@@ -4,7 +4,8 @@ import { ToolRegistry } from '../tools/registry.js';
 import { countEngineerTokens } from './pagination.js';
 export function runEngineerSession(index, root, prompt, tools, role, effort, options, task = index.handIn.task) {
     const registry = new ToolRegistry();
-    for (const tool of options.taskTool ? [...tools, options.taskTool] : tools)
+    const extraTools = [...(options.taskTool ? [options.taskTool] : []), ...(options.taskTools ?? [])];
+    for (const tool of [...tools, ...extraTools])
         registry.register(options.gate ? { ...tool, execute: async (input, context) => {
                 options.gate();
                 options.beforeTool?.(tool.name, input);
@@ -12,8 +13,15 @@ export function runEngineerSession(index, root, prompt, tools, role, effort, opt
                 const budget = typeof input.budget === 'number' ? Math.min(cap, input.budget) : cap;
                 const result = await tool.execute(Object.hasOwn(tool.inputSchema.properties ?? {}, 'budget') ? { ...input, budget } : input, context);
                 options.gate();
-                if (!result.isError)
+                if (result.isError) {
+                    options.onToolError?.(tool.name, result.output);
+                }
+                else {
+                    if (tool.name === 'engineer_inspect' && /"capability"\s*:\s*"(?:rejected|invalid-response)"/.test(result.output)) {
+                        options.onToolError?.(tool.name, result.output);
+                    }
                     await options.afterTool?.(tool.name, input);
+                }
                 if (countEngineerTokens(result.output) <= cap)
                     return result;
                 return { ...result, output: '{"error":"Tool response exceeds the evidence limit."}', isError: true };
@@ -21,6 +29,8 @@ export function runEngineerSession(index, root, prompt, tools, role, effort, opt
     return runRoleSession({
         config: options.config, binding: options.binding, llmRunner: options.llmRunner,
         attemptBudget: options.attemptBudget, maxSteps: options.maxSteps, pleInference: options.pleInference,
+        maxRetries: options.maxRetries, retryBaseDelayMs: options.retryBaseDelayMs, maxRetryWaitMs: options.maxRetryWaitMs,
+        onModelError: options.onModelError,
         role, effort, registry, workspaceCwd: root, fileState: new FileStateCache(),
         systemPrompt: prompt + '\n\n' + index.promptPrefix, userPrompt: task,
         signal: options.signal ?? new AbortController().signal,

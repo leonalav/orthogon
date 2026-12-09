@@ -703,6 +703,9 @@ export interface RunRoleSessionParams {
   llmRunner?: LlmRunner;
   attemptBudget?: ProviderAttemptBudget;
   pleInference?: boolean;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  maxRetryWaitMs?: number;
   maxSteps?: number;
   idleTimeoutMs?: number;
   suppressRawTextStream?: boolean;
@@ -712,6 +715,7 @@ export interface RunRoleSessionParams {
   onToolOutput?: (info: { toolName: string; summary: string; output: string }) => void;
   onBeforeFileMutate?: (absPath: string) => Promise<void>;
   onLog?: (line: string) => void;
+  onModelError?: (info: { attempt?: number; maxRetries?: number; waitMs?: number; error: string; retryable?: boolean }) => void;
   onUsage?: (delta: { tokens: number; costUsd: number }) => void;
 }
 
@@ -872,12 +876,24 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
           ...(params.attemptBudget ? { attemptBudget: params.attemptBudget } : {}),
           ...(params.pleInference ? { pleInference: true } : {}),
           ...(!params.llmRunner
-            ? { maxRetries: 4, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000 }
+            ? {
+                maxRetries: params.maxRetries ?? 4,
+                retryBaseDelayMs: params.retryBaseDelayMs ?? 1500,
+                maxRetryWaitMs: params.maxRetryWaitMs ?? 15_000,
+              }
             : {}),
           onToolCallStart: () => {
             resetIdleTimer();
           },
           onRetry: (info) => {
+            resetIdleTimer();
+            params.onModelError?.({
+              attempt: info.attempt,
+              maxRetries: info.maxRetries,
+              waitMs: info.waitMs,
+              error: info.error,
+              retryable: true,
+            });
             onLog?.(
               `◌ API error (${normalizeInline(info.error)}) — retrying (${info.attempt}/${info.maxRetries}) in ${(info.waitMs / 1000).toFixed(1)}s…`,
             );
@@ -917,14 +933,17 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
           thinkBuf = '';
           textBuf = '';
           announcedCompiling = false;
-          onLog?.(`◌ Connection stalled after ${Math.round(idleTimeoutMs / 1000)}s — retrying request (${attempt + 1}/${maxIdleRetries})…`);
+          const stallMsg = `Connection stalled after ${Math.round(idleTimeoutMs / 1000)}s`;
+          params.onModelError?.({ attempt: attempt + 1, maxRetries: maxIdleRetries, waitMs: 0, error: stallMsg, retryable: true });
+          onLog?.(`◌ ${stallMsg} — retrying request (${attempt + 1}/${maxIdleRetries})…`);
           continue;
         }
         if (retryable && attempt < maxIdleRetries) {
           thinkBuf = '';
           textBuf = '';
           announcedCompiling = false;
-          const waitMs = params.llmRunner ? 20 : 1500 * (attempt + 1);
+          const waitMs = params.llmRunner ? 20 : Math.min(params.maxRetryWaitMs ?? 15_000, 1500 * (attempt + 1));
+          params.onModelError?.({ attempt: attempt + 1, maxRetries: maxIdleRetries, waitMs, error: errMsg, retryable: true });
           onLog?.(`◌ API error (${normalizeInline(errMsg)}) — retrying (${attempt + 1}/${maxIdleRetries})…`);
           await new Promise<void>((resolve) => {
             if (signal.aborted) {
@@ -947,6 +966,7 @@ export async function runRoleSession(params: RunRoleSessionParams): Promise<RunR
           }
           continue;
         }
+        params.onModelError?.({ error: errMsg, retryable });
         onLog?.(`✕ API error: ${normalizeInline(errMsg)}`);
         const lastMsg = messages[messages.length - 1];
         if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.toolCalls?.length) {

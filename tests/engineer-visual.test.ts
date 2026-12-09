@@ -264,3 +264,111 @@ test('pinned development drawing is indexed and renderable through /engineer', {
       hit.locator.box[3] < adjacent.locator.box![1]));
   }
 });
+
+test('visual inspect clamps minor edge-rounding overshoot, allows null value/units, includes crop dimensions, and rejects gross bounds', async t => {
+  const { bindEngineerVision } = await import('../src/core/engineer/visual.js');
+  const options = fixture(t);
+  const index = await setupEngineer(options);
+  const image = index.fileMap.files[0];
+  const crop = await index.render({ fileId: image.id, box: [35, 8, 45, 20] });
+  assert.deepEqual([crop.width, crop.height], [10, 12]);
+
+  let seenPrompt = '';
+  let mode: 'edge' | 'gross' = 'edge';
+  const vision = bindEngineerVision({
+    modelId: 'z-ai/glm-5.3-flash',
+    provider: { id: 'glm', name: 'GLM', kind: 'custom', baseUrl: 'https://fixture.invalid/v1', apiKey: 'test', selectedModels: ['z-ai/glm-5.3-flash'] },
+    pleInference: false,
+  }, async params => {
+    seenPrompt = params.messages[0].content;
+    return {
+      text: JSON.stringify({
+        observations: mode === 'edge'
+          ? [{ text: 'EDGE LABEL', value: null, units: null, box: [2, 2, crop.width + 1, crop.height + 2] }]
+          : [{ text: 'OUT OF BOUNDS', box: [2, 2, crop.width + 20, crop.height] }],
+      }),
+      thinking: '', stopReason: 'end_turn', toolCalls: [],
+      usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, isEstimated: false },
+    };
+  });
+
+  const accepted = await index.inspect(crop.cropId, 'Read label', vision);
+  assert.match(seenPrompt, /10x12 pixels/);
+  assert.equal(accepted.capability, 'accepted');
+  assert.equal(accepted.observations.length, 1);
+  assert.deepEqual(accepted.observations[0].locator, { box: [37, 10, 45, 20] });
+  assert.equal(accepted.observations[0].value, undefined);
+  assert.equal(accepted.observations[0].units, undefined);
+
+  mode = 'gross';
+  const rejected = await index.inspect(crop.cropId, 'Read label', vision);
+  assert.equal(rejected.capability, 'invalid-response');
+});
+
+test('standalone images accept page 1 (rejecting page 2+) and sweep at native scale 1', async t => {
+  const options = fixture(t);
+  const sheet = new PNG({ width: 1600, height: 1100 });
+  const wide = new PNG({ width: 2200, height: 100 });
+  fs.writeFileSync(path.join(options.root, 'Sheet.png'), PNG.sync.write(sheet));
+  fs.writeFileSync(path.join(options.root, 'Wide.png'), PNG.sync.write(wide));
+  const index = await setupEngineer(options);
+  const sheetFile = index.fileMap.files.find(file => file.relativePath === 'Sheet.png')!;
+  const wideFile = index.fileMap.files.find(file => file.relativePath === 'Wide.png')!;
+
+  const omitted = await index.render({ fileId: sheetFile.id, box: [0, 0, 20, 20] });
+  const pageOne = await index.render({ fileId: sheetFile.id, page: 1, box: [0, 0, 20, 20] });
+  assert.equal(pageOne.cropId, omitted.cropId);
+  await assert.rejects(index.render({ fileId: sheetFile.id, page: 2, box: [0, 0, 20, 20] }), /without a page number/i);
+
+  const sheetDims: [number, number][] = [];
+  const sweptSheet = await index.sweep(sheetFile.id, {
+    model: 'z-ai/glm-5.3-flash',
+    request: async req => {
+      sheetDims.push([req.width, req.height]);
+      return { text: JSON.stringify({ observations: [{ text: 'TAG', box: [10, 10, 40, 25] }] }) };
+    },
+  });
+  assert.deepEqual(sheetDims, [[1600, 1100]]);
+  const ev = await index.visualEvidence(sweptSheet.coverage[0].regions[0].evidenceId!);
+  assert.deepEqual(ev.observations[0].locator, { box: [10, 10, 40, 25] });
+
+  const wideDims: [number, number][] = [];
+  await index.sweep(wideFile.id, {
+    model: 'z-ai/glm-5.3-flash',
+    request: async req => {
+      wideDims.push([req.width, req.height]);
+      return { text: JSON.stringify({ observations: [{ text: 'WIDE', box: [10, 10, 40, 25] }] }) };
+    },
+  });
+  assert.deepEqual(wideDims, [[2048, 100], [280, 100]]);
+});
+
+test('engineer_sweep and engineer_inspect are serialized to avoid upstream vision burst 429s', async t => {
+  const options = fixture(t);
+  const index = await setupEngineer(options);
+  const tools = createEngineerTools(index);
+  const byName = new Map(tools.map(tool => [tool.name, tool]));
+  assert.equal(byName.get('engineer_sweep')?.isConcurrencySafe?.({}), false);
+  assert.equal(byName.get('engineer_inspect')?.isConcurrencySafe?.({}), false);
+  for (const serial of ['engineer_governing', 'engineer_fact', 'engineer_rule', 'engineer_check', 'engineer_guard', 'engineer_draft']) {
+    assert.equal(byName.get(serial)?.isConcurrencySafe?.({}), false, serial);
+  }
+});
+
+test('VisualReader.inspect preserves upstream HTTP error details in diagnostic without crashing', async t => {
+  const options = fixture(t);
+  const index = await setupEngineer(options);
+  const image = index.fileMap.files[0];
+  const crop = await index.render({ fileId: image.id, box: [0, 0, 20, 20] });
+  const rejected = await index.inspect(crop.cropId, 'Read label', {
+    model: 'openai-compatible/gpt-6.1-terra',
+    request: async () => {
+      throw new Error('HTTP 429: Upstream rate limit exceeded, please retry later');
+    },
+  });
+  assert.equal(rejected.capability, 'rejected');
+  const diagnostic = rejected.attempts.at(-1)?.diagnostic ?? '';
+  assert.match(diagnostic, /failed/i);
+  assert.match(diagnostic, /HTTP 429/i);
+  assert.match(diagnostic, /rate limit/i);
+});

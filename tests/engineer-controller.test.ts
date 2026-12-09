@@ -408,3 +408,533 @@ test('unsupported Fix leaves the finding open in the Hand-in manifest and preser
   assert.equal(fs.readFileSync(path.join(outputRoot, 'Memo.txt'), 'utf8'), memo);
   assert.equal(result.manifest?.outputs[0].sha256, digest(memo));
 });
+
+test('Lab profile enables vision for GLM models and uses 8192 vision output cap', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  const raster = new PNG({ width: 32, height: 32 });
+  fs.writeFileSync(path.join(input, 'Sheet.png'), PNG.sync.write(raster));
+  const glmBinding: ResolvedModelBinding = {
+    alias: 'glm',
+    modelRef: { key: 'glm::z-ai/glm-5.3-flash', modelId: 'z-ai/glm-5.3-flash', providerId: 'glm', providerName: 'GLM' },
+    provider: { id: 'glm', name: 'GLM', kind: 'custom',
+      baseUrl: 'https://integrate.api.nvidia.com/v1', apiKey: 'do-not-persist', selectedModels: ['z-ai/glm-5.3-flash'] },
+  };
+  let cropId = '';
+  let visionMaxTokens: number | undefined;
+  let inspectCapability = '';
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A2',
+    profile: { kind: 'lab', defaultBinding: 'glm' },
+  }, {
+    config: createEmptyConfig(), bindings: [glmBinding],
+    llmRunner: async request => {
+      const userAttachments = request.messages.at(-1)?.attachments;
+      if (userAttachments?.length) {
+        visionMaxTokens = request.maxOutputTokens;
+        return {
+          text: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [1, 1, 10, 10] }] }),
+          thinking: '', stopReason: 'end_turn', toolCalls: [], usage: reported,
+        };
+      }
+      const prefix = request.messages[0].content;
+      const toolMsgs = request.messages.filter(m => m.role === 'tool');
+      if (prefix.startsWith('Read the files.')) {
+        if (toolMsgs.length === 0) {
+          const map = JSON.parse(/(\{"version":1,.*\})/s.exec(prefix)![1]);
+          return reply('', [['engineer_render', { fileId: map.files[0].id }]]);
+        }
+        if (toolMsgs.length === 1) {
+          cropId = JSON.parse(toolMsgs[0].content).cropId;
+          return reply('', [['engineer_inspect', { cropId, question: 'Read dimension' }]]);
+        }
+        if (toolMsgs.length === 2) {
+          inspectCapability = JSON.parse(toolMsgs[1].content).capability;
+        }
+      }
+      if (prefix.startsWith('Solve.') || prefix.startsWith('Complete the deliverables.')) {
+        if (toolMsgs.length === 0) {
+          return reply('', [['engineer_write_output', { path: '/Memo.txt', text: 'OK\n' }]]);
+        }
+      }
+      return reply('Ready');
+    },
+  });
+  assert.equal(inspectCapability, 'accepted');
+  assert.equal(visionMaxTokens, 8192);
+  assert.equal(result.manifest?.status, 'passed');
+});
+
+test('vision image attachment does not overestimate base64 bytes as tens of thousands of input tokens', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  const raster = new PNG({ width: 768, height: 768 });
+  let seed = 0x12345678;
+  for (let i = 0; i < raster.data.length; i += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    raster.data[i] = seed & 0xff;
+    raster.data[i + 1] = (seed >>> 8) & 0xff;
+    raster.data[i + 2] = (seed >>> 16) & 0xff;
+    raster.data[i + 3] = 255;
+  }
+  const pngBytes = PNG.sync.write(raster);
+  assert.ok(pngBytes.length > 400_000, `expected >400KB PNG, got ${pngBytes.length}`);
+  fs.writeFileSync(path.join(input, 'Noisy.png'), pngBytes);
+
+  const glmBinding: ResolvedModelBinding = {
+    alias: 'glm',
+    modelRef: { key: 'glm::z-ai/glm-5.3-flash', modelId: 'z-ai/glm-5.3-flash', providerId: 'glm', providerName: 'GLM' },
+    provider: { id: 'glm', name: 'GLM', kind: 'custom',
+      baseUrl: 'https://integrate.api.nvidia.com/v1', apiKey: 'do-not-persist', selectedModels: ['z-ai/glm-5.3-flash'] },
+  };
+  let inspectCapability = '';
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A2',
+    limits: { tokens: 50_000 },
+    profile: { kind: 'lab', defaultBinding: 'glm' },
+  }, {
+    config: createEmptyConfig(), bindings: [glmBinding],
+    llmRunner: async request => {
+      const userAttachments = request.messages.at(-1)?.attachments;
+      if (userAttachments?.length) {
+        return {
+          text: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [1, 1, 10, 10] }] }),
+          thinking: '', stopReason: 'end_turn', toolCalls: [], usage: reported,
+        };
+      }
+      const prefix = request.messages[0].content;
+      const toolMsgs = request.messages.filter(m => m.role === 'tool');
+      if (prefix.startsWith('Read the files.')) {
+        if (toolMsgs.length === 0) {
+          const map = JSON.parse(/(\{"version":1,.*\})/s.exec(prefix)![1]);
+          return reply('', [['engineer_render', { fileId: map.files[0].id, box: [0, 0, 768, 768], scale: 1 }]]);
+        }
+        if (toolMsgs.length === 1) {
+          const cropId = JSON.parse(toolMsgs[0].content).cropId;
+          return reply('', [['engineer_inspect', { cropId, question: 'Read dimension' }]]);
+        }
+        if (toolMsgs.length === 2) {
+          inspectCapability = JSON.parse(toolMsgs[1].content).capability;
+        }
+      }
+      if (prefix.startsWith('Solve.') || prefix.startsWith('Complete the deliverables.')) {
+        if (toolMsgs.length === 0) {
+          return reply('', [['engineer_write_output', { path: '/Memo.txt', text: 'OK\n' }]]);
+        }
+      }
+      return reply('Ready');
+    },
+  });
+  assert.equal(inspectCapability, 'accepted');
+  assert.ok(result.spend.attempts.every(item => item.input < 6000),
+    `expected all attempts <6000 reserved input tokens, got ${JSON.stringify(result.spend.attempts.map(a => a.input))}`);
+  assert.equal(result.manifest?.status, 'passed');
+});
+
+test('A4 skips review with zero calls when safe-draft produces no deliverables', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const directory = workspace(t);
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(outputRoot);
+  let reviewCalls = 0;
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot,
+    task: 'Required output: /Memo.txt', configuration: 'A4',
+    profile: { kind: 'lab', defaultBinding: binding.alias },
+  }, {
+    config: createEmptyConfig(), bindings: [binding],
+    llmRunner: async ({ messages }) => {
+      if (messages[0].content.startsWith('Fresh-eyes check.')) {
+        reviewCalls++;
+      }
+      return reply('Ready');
+    },
+  });
+  assert.equal(reviewCalls, 0);
+  const reviewTransition = result.transitions.find(item => item.from === 'review');
+  assert.deepEqual([reviewTransition?.to, reviewTransition?.reason], ['hand-in', 'no-deliverables']);
+  assert.equal(result.manifest?.status, 'failed');
+});
+
+test('gpt-6.1-terra A1 uses solveEffort xhigh on solve and visionEffort low on vision inspect', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  fs.writeFileSync(path.join(input, 'Sheet.png'), PNG.sync.write(new PNG({ width: 32, height: 32 })));
+
+  const terraBinding: ResolvedModelBinding = {
+    alias: 'terra',
+    modelRef: { key: 'terra::gpt-6.1-terra', modelId: 'gpt-6.1-terra', providerId: 'terra', providerName: 'Terra' },
+    provider: { id: 'terra', name: 'Terra', kind: 'custom',
+      baseUrl: 'https://fixture.invalid/v1', apiKey: 'do-not-persist', selectedModels: ['gpt-6.1-terra'] },
+  };
+  const requests: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(init.body as string);
+    requests.push(req);
+    const lastUser = req.messages.at(-1);
+    const isVision = Array.isArray(lastUser?.content) && lastUser.content.some((p: any) => p.type === 'image_url');
+    if (isVision) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [1, 1, 10, 10] }] }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 10 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    const toolMsgs = req.messages.filter((m: any) => m.role === 'tool');
+    if (toolMsgs.length === 0) {
+      const map = JSON.parse(/(\{"version":1,.*\})/s.exec(req.messages[0].content)![1]);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'r1', type: 'function', function: { name: 'engineer_render', arguments: JSON.stringify({ fileId: map.files[0].id }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 1) {
+      const cropId = JSON.parse(toolMsgs[0].content).cropId;
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'i1', type: 'function', function: { name: 'engineer_inspect', arguments: JSON.stringify({ cropId, question: 'Read dim' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 25, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 2) {
+      assert.equal(JSON.parse(toolMsgs[1].content).capability, 'accepted');
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'w1', type: 'function', function: { name: 'engineer_write_output', arguments: JSON.stringify({ path: '/Memo.txt', text: 'OK\n' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 30, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 35, completion_tokens: 2 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A1',
+    solveEffort: 'xhigh', visionEffort: 'low',
+    profile: { kind: 'lab', defaultBinding: 'terra' },
+  } as any, { config: createEmptyConfig(), bindings: [terraBinding] });
+
+  assert.equal(result.manifest?.status, 'passed');
+  const visionReqs = requests.filter(r => Array.isArray(r.messages.at(-1)?.content));
+  const solveReqs = requests.filter(r => !Array.isArray(r.messages.at(-1)?.content));
+  assert.equal(visionReqs.length, 1);
+  assert.equal(visionReqs[0].reasoning_effort, 'low');
+  assert.ok(solveReqs.length >= 2);
+  assert.ok(solveReqs.every(r => r.reasoning_effort === 'xhigh'));
+});
+
+test('HTTP 429 triggers vision retry with backoff and refunds 429 reservations from budget and calls limit', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  fs.writeFileSync(path.join(input, 'Sheet.png'), PNG.sync.write(new PNG({ width: 32, height: 32 })));
+
+  const terraBinding: ResolvedModelBinding = {
+    alias: 'terra',
+    modelRef: { key: 'terra::gpt-6.1-terra', modelId: 'gpt-6.1-terra', providerId: 'terra', providerName: 'Terra' },
+    provider: { id: 'terra', name: 'Terra', kind: 'custom',
+      baseUrl: 'https://fixture.invalid/v1', apiKey: 'do-not-persist', selectedModels: ['gpt-6.1-terra'] },
+  };
+  let visionCalls = 0;
+  let solveStep = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(init.body as string);
+    const lastUser = req.messages.at(-1);
+    const isVision = Array.isArray(lastUser?.content) && lastUser.content.some((p: any) => p.type === 'image_url');
+    if (isVision) {
+      visionCalls += 1;
+      if (visionCalls <= 2) {
+        return new Response(JSON.stringify({ error: { message: 'Upstream rate limit exceeded, please retry later' } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '0' },
+        });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [1, 1, 10, 10] }] }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 10 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    solveStep += 1;
+    const toolMsgs = req.messages.filter((m: any) => m.role === 'tool');
+    if (toolMsgs.length === 0) {
+      const map = JSON.parse(/(\{"version":1,.*\})/s.exec(req.messages[0].content)![1]);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'r1', type: 'function', function: { name: 'engineer_render', arguments: JSON.stringify({ fileId: map.files[0].id }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 1) {
+      const renderOut = JSON.parse(toolMsgs[0].content);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'i1', type: 'function', function: { name: 'engineer_inspect', arguments: JSON.stringify({ cropId: renderOut.cropId, question: 'Read' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 25, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 2) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'w1', type: 'function', function: { name: 'engineer_write_output', arguments: JSON.stringify({ path: '/Memo.txt', text: 'Reviewed 460 mm.\n' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 30, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 35, completion_tokens: 2 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+
+  // limits.calls = 5 covers the 4 solve calls + 1 successful vision call;
+  // only passes if the 2 HTTP 429 retries do not count against limits.calls or keep phantom token reservations.
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A1',
+    solveEffort: 'xhigh', visionEffort: 'low',
+    limits: { calls: 5, tokens: 20000 },
+    profile: { kind: 'lab', defaultBinding: 'terra' },
+  } as any, { config: createEmptyConfig(), bindings: [terraBinding] });
+
+  assert.equal(visionCalls, 3);
+  assert.equal(result.manifest?.status, 'passed');
+  const refunded = result.spend.attempts.filter(a => a.status === 'unreported' && a.tokens === 0 && a.usd === 0);
+  assert.equal(refunded.length, 2);
+});
+
+test('engineer_inspect with exhausted HTTP 429 notifies error telemetry and refunds all 429 reservations', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  fs.writeFileSync(path.join(input, 'Sheet.png'), PNG.sync.write(new PNG({ width: 32, height: 32 })));
+
+  const terraBinding: ResolvedModelBinding = {
+    alias: 'terra',
+    modelRef: { key: 'terra::gpt-6.1-terra', modelId: 'gpt-6.1-terra', providerId: 'terra', providerName: 'Terra' },
+    provider: { id: 'terra', name: 'Terra', kind: 'custom',
+      baseUrl: 'https://fixture.invalid/v1', apiKey: 'do-not-persist', selectedModels: ['gpt-6.1-terra'] },
+  };
+  let visionCalls = 0;
+  const toolErrors: Array<{ tool: string; output: string }> = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(init.body as string);
+    const lastUser = req.messages.at(-1);
+    const isVision = Array.isArray(lastUser?.content) && lastUser.content.some((p: any) => p.type === 'image_url');
+    if (isVision) {
+      visionCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'Upstream rate limit exceeded, please retry later' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '0' },
+      });
+    }
+    const toolMsgs = req.messages.filter((m: any) => m.role === 'tool');
+    if (toolMsgs.length === 0) {
+      const map = JSON.parse(/(\{"version":1,.*\})/s.exec(req.messages[0].content)![1]);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'r1', type: 'function', function: { name: 'engineer_render', arguments: JSON.stringify({ fileId: map.files[0].id }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 1) {
+      const renderOut = JSON.parse(toolMsgs[0].content);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'i1', type: 'function', function: { name: 'engineer_inspect', arguments: JSON.stringify({ cropId: renderOut.cropId, question: 'Read' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 25, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 2) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'w1', type: 'function', function: { name: 'engineer_write_output', arguments: JSON.stringify({ path: '/Memo.txt', text: 'Fallback.\n' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 30, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 35, completion_tokens: 2 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A1',
+    solveEffort: 'xhigh', visionEffort: 'low',
+    limits: { calls: 10, tokens: 20000 },
+    profile: { kind: 'lab', defaultBinding: 'terra' },
+  } as any, {
+    config: createEmptyConfig(),
+    bindings: [terraBinding],
+    onToolError: (_stage, tool, output) => toolErrors.push({ tool, output }),
+  });
+
+  assert.equal(visionCalls, 5);
+  assert.equal(result.manifest?.status, 'passed');
+  const refunded = result.spend.attempts.filter(a => a.status === 'unreported' && a.tokens === 0 && a.usd === 0);
+  assert.equal(refunded.length, 5);
+  assert.ok(result.spend.tokens < 1000, `Expected refunded 429 tokens, got ${result.spend.tokens}`);
+  assert.ok(toolErrors.some(e => e.tool === 'engineer_inspect' && /rejected/.test(e.output) && /rate limit/i.test(e.output)));
+});
+
+test('configured maxRetries (500) and maxRetryWaitMs (15000) apply to stage and vision calls and report via onModelError', async t => {
+  const { startEngineerRun } = await import('../src/core/engineer/controller.js');
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const outputRoot = path.join(directory, 'output');
+  fs.mkdirSync(input);
+  fs.mkdirSync(outputRoot);
+  fs.writeFileSync(path.join(input, 'Sheet.png'), PNG.sync.write(new PNG({ width: 32, height: 32 })));
+
+  const terraBinding: ResolvedModelBinding = {
+    alias: 'terra',
+    modelRef: { key: 'terra::gpt-6.1-terra', modelId: 'gpt-6.1-terra', providerId: 'terra', providerName: 'Terra' },
+    provider: { id: 'terra', name: 'Terra', kind: 'custom',
+      baseUrl: 'https://fixture.invalid/v1', apiKey: 'do-not-persist', selectedModels: ['gpt-6.1-terra'] },
+  };
+  let stageCalls = 0;
+  let visionCalls = 0;
+  const modelErrors: Array<any> = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(init.body as string);
+    const lastUser = req.messages.at(-1);
+    const isVision = Array.isArray(lastUser?.content) && lastUser.content.some((p: any) => p.type === 'image_url');
+    if (isVision) {
+      visionCalls += 1;
+      if (visionCalls <= 6) {
+        return new Response(JSON.stringify({ error: { message: 'Upstream rate limit exceeded' } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '0' },
+        });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [1, 1, 10, 10] }] }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 10 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    stageCalls += 1;
+    if (stageCalls <= 6) {
+      return new Response(JSON.stringify({ error: { message: 'Upstream 503 overloaded' } }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '0' },
+      });
+    }
+    const toolMsgs = req.messages.filter((m: any) => m.role === 'tool');
+    if (toolMsgs.length === 0) {
+      const map = JSON.parse(/(\{"version":1,.*\})/s.exec(req.messages[0].content)![1]);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'r1', type: 'function', function: { name: 'engineer_render', arguments: JSON.stringify({ fileId: map.files[0].id }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 1) {
+      const renderOut = JSON.parse(toolMsgs[0].content);
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'i1', type: 'function', function: { name: 'engineer_inspect', arguments: JSON.stringify({ cropId: renderOut.cropId, question: 'Read' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 25, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (toolMsgs.length === 2) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { tool_calls: [{ id: 'w1', type: 'function', function: { name: 'engineer_write_output', arguments: JSON.stringify({ path: '/Memo.txt', text: 'Verified 460 mm.\n' }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 30, completion_tokens: 5 },
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 35, completion_tokens: 2 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+
+  const result = await startEngineerRun({
+    runDir: path.join(directory, 'run'), outputRoot, root: input,
+    task: 'Required output: /Memo.txt', configuration: 'A1',
+    solveEffort: 'xhigh', visionEffort: 'low',
+    maxRetries: 500, retryBaseDelayMs: 1500, maxRetryWaitMs: 15_000,
+    limits: { calls: 10, tokens: 30000 },
+    profile: { kind: 'lab', defaultBinding: 'terra' },
+  } as any, {
+    config: createEmptyConfig(),
+    bindings: [terraBinding],
+    onModelError: (info: any) => modelErrors.push(info),
+  });
+
+  assert.equal(result.manifest?.status, 'passed');
+  assert.ok(stageCalls >= 10, `Expected stage calls to retry 6 times + 4 turns, got ${stageCalls}`);
+  assert.equal(visionCalls, 7);
+  assert.equal(modelErrors.filter(e => e.kind === 'stage' && e.maxRetries === 500 && /503/.test(e.error)).length, 6);
+  assert.equal(modelErrors.filter(e => e.kind === 'vision' && e.maxRetries === 500 && /rate limit/i.test(e.error)).length, 6);
+  const refunded = result.spend.attempts.filter(a => a.status === 'unreported' && a.tokens === 0 && a.usd === 0);
+  assert.equal(refunded.length, 12);
+  assert.ok(result.spend.tokens < 1000, `Expected refunded 429/503 tokens, got ${result.spend.tokens}`);
+});
+
+test('retry backoff gap is strictly capped at maxRetryWaitMs (15000 ms) even with large Retry-After or high attempt count', async t => {
+  const { streamChatCompletion } = await import('../src/core/llm.js');
+  const terraProvider = {
+    id: 'terra', name: 'Terra', kind: 'custom' as const,
+    baseUrl: 'https://fixture.invalid/v1', apiKey: 'do-not-persist', selectedModels: ['gpt-6.1-terra'],
+  };
+
+  let mode: 'retryAfter' | 'baseDelay' = 'retryAfter';
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (mode === 'retryAfter') {
+      return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '120' },
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: 'Service unavailable' } }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  const waits1: number[] = [];
+  const c1 = new AbortController();
+  await assert.rejects(streamChatCompletion({
+    provider: terraProvider,
+    modelId: 'gpt-6.1-terra',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxRetries: 500,
+    retryBaseDelayMs: 1500,
+    maxRetryWaitMs: 15_000,
+    signal: c1.signal,
+    onRetry: info => { waits1.push(info.waitMs); c1.abort(); },
+  }));
+  assert.deepEqual(waits1, [15_000]);
+
+  mode = 'baseDelay';
+  const waits2: number[] = [];
+  const c2 = new AbortController();
+  await assert.rejects(streamChatCompletion({
+    provider: terraProvider,
+    modelId: 'gpt-6.1-terra',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxRetries: 500,
+    retryBaseDelayMs: 20_000,
+    maxRetryWaitMs: 15_000,
+    signal: c2.signal,
+    onRetry: info => { waits2.push(info.waitMs); c2.abort(); },
+  }));
+  assert.deepEqual(waits2, [15_000]);
+});

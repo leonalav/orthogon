@@ -131,7 +131,7 @@ function parseRetryAfterMs(res) {
         return undefined;
     const secs = Number.parseFloat(header);
     if (Number.isFinite(secs) && secs >= 0) {
-        return Math.min(5000, Math.round(secs * 1000));
+        return Math.min(15_000, Math.round(secs * 1000));
     }
     return undefined;
 }
@@ -231,17 +231,18 @@ async function iterateSseEvents(body, onEvent) {
     }
     flushEvent();
 }
-function mapEffortToOpenAI(effort) {
+function mapEffortToOpenAI(effort, modelId = '') {
     switch (effort) {
         case 'low':
             return 'low';
         case 'medium':
             return 'medium';
         case 'high':
+            return 'high';
         case 'xhigh':
         case 'max':
         case 'ultra':
-            return 'high';
+            return /^gpt-[6-9]/i.test(modelId) ? 'xhigh' : 'high';
         default:
             return undefined;
     }
@@ -294,6 +295,29 @@ function requestedOutputCap(params) {
     const thinking = provider.kind === 'anthropic' ? getAnthropicThinkingBudget(effort, modelId) : null;
     return Math.max(DEFAULT_BUDGETED_OUTPUT_TOKENS, thinking ? thinking + 4096 : 0);
 }
+function estimatePromptTokens(prompt) {
+    let imageCount = 0;
+    const serialized = JSON.stringify(prompt, function (key, value) {
+        if (typeof value === 'string') {
+            if (/^data:image\/[^;]+;base64,/i.test(value)) {
+                imageCount++;
+                return '[image]';
+            }
+            if ((key === 'base64' || key === 'data') && value.length > 256 && this && typeof this === 'object') {
+                const parent = this;
+                const media = typeof parent.mediaType === 'string' ? parent.mediaType
+                    : typeof parent.media_type === 'string' ? parent.media_type
+                        : typeof parent.mimeType === 'string' ? parent.mimeType : '';
+                if (parent.kind === 'image' || parent.type === 'base64' || /^image\//i.test(media)) {
+                    imageCount++;
+                    return '[image]';
+                }
+            }
+        }
+        return value;
+    }) ?? '';
+    return estimateTextTokens(serialized) + imageCount * 2048;
+}
 async function withOutputReservation(params, prompt, run) {
     if (!hasHardOutputCap(params))
         return run();
@@ -301,9 +325,10 @@ async function withOutputReservation(params, prompt, run) {
     const requested = requestedOutputCap(params);
     // Estimate the serialized prompt and tools, including media and protocol framing.
     // This is a heuristic, not a provider tokenizer. Estimated usage never refunds the reservation.
-    const inputTokens = params.attemptBudget ? estimateTextTokens(JSON.stringify(prompt)) : 0;
+    const inputTokens = params.attemptBudget ? estimatePromptTokens(prompt) : 0;
     const reservation = params.attemptBudget?.({ inputTokens, maxOutputTokens: requested });
     let reportedUsage;
+    let rateLimited = false;
     try {
         const cap = reservation ? Math.min(requested, outputCap(reservation.maxOutputTokens)) : requested;
         const result = await run(cap);
@@ -320,8 +345,14 @@ async function withOutputReservation(params, prompt, run) {
         }
         return result;
     }
+    catch (error) {
+        if (error instanceof ProviderStreamError && error.status !== undefined && (error.status === 429 || error.status >= 500)) {
+            rateLimited = true;
+        }
+        throw error;
+    }
     finally {
-        reservation?.settle(reportedUsage);
+        reservation?.settle(reportedUsage, rateLimited ? { rateLimited: true } : undefined);
     }
 }
 /** An injected runner is responsible for at most one send and for honoring its explicit cap. */
@@ -770,8 +801,8 @@ async function streamOpenAICompatible(params) {
             },
         }));
     }
-    const reasoningEffort = mapEffortToOpenAI(effort);
-    if (reasoningEffort && /^o[134]|gpt-5/i.test(modelId)) {
+    const reasoningEffort = mapEffortToOpenAI(effort, modelId);
+    if (reasoningEffort && /^(?:o[134]|gpt-[5-9])/i.test(modelId)) {
         basePayload.reasoning_effort = reasoningEffort;
     }
     if (params.pleInference && /^gemini-4-argon$/i.test(modelId)) {
@@ -1410,7 +1441,7 @@ export async function streamChatCompletion(params) {
             if (!canRetry) {
                 throw normalizedErr;
             }
-            const waitMs = Math.min(params.maxRetryWaitMs ?? 5000, normalizedErr.retryAfterMs ?? baseDelayMs * Math.pow(2, attempt));
+            const waitMs = Math.min(params.maxRetryWaitMs ?? 5000, normalizedErr.retryAfterMs ?? baseDelayMs * Math.pow(2, Math.min(attempt, 30)));
             params.onRetry?.({
                 attempt: attempt + 1,
                 maxRetries,

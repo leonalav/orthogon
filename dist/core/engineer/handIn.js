@@ -39,7 +39,9 @@ function field(evidence) {
 /** Preserve original spelling, separators and evidence. The only input is task text. */
 export function captureHandIn(task) {
     const paths = [];
+    const describedPaths = [];
     const formats = [];
+    let outputSection = false;
     for (const [index, quote] of task.split(/\r\n|\n|\r/).entries()) {
         const add = (list, value) => {
             const trimmed = value.trim();
@@ -49,6 +51,14 @@ export function captureHandIn(task) {
             if (unquoted)
                 list.push({ value: unquoted, quote, line: index + 1 });
         };
+        const heading = /^\s*#{1,6}\s+(.+?)\s*#*\s*$/.exec(quote);
+        if (heading)
+            outputSection = /^(?:expected|required) outputs?$|^deliverables$/i.test(heading[1]);
+        if (outputSection) {
+            const declaration = /^\s*(?:[-*]\s+)?(?:one|an?)\s+(?:[\w-]+\s+){0,6}(?:script|file|model|report|spreadsheet|workbook|archive)\s+(?:at|in)\s+(\x60\/?[\w. -]+(?:\/[\w. -]+)*\.[\w-]+\x60)/i.exec(quote);
+            if (declaration)
+                add(describedPaths, declaration[1]);
+        }
         const label = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:(?:output|deliverable|hand[- ]?in)\s+)?(path|format)\s*:(?:\*\*)?\s*(.*?)\s*$/i.exec(quote);
         if (label) {
             add(label[1].toLowerCase() === 'path' ? paths : formats, label[2]);
@@ -68,5 +78,5 @@ export function captureHandIn(task) {
                 add(formats, format[1]);
         }
     }
-    return { task, path: field(paths), format: field(formats) };
+    return { task, path: field(paths.length ? paths : describedPaths), format: field(formats) };
 }

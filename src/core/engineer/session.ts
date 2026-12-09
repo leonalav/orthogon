@@ -20,29 +20,45 @@ export interface EngineerSessionOptions {
   gate?: () => void;
   evidenceTokens?: number;
   pleInference?: boolean;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  maxRetryWaitMs?: number;
+  onModelError?: (info: { attempt?: number; maxRetries?: number; waitMs?: number; error: string; retryable?: boolean }) => void;
   vision?: VisionBinding;
   afterTool?: (name: string, input: Record<string, unknown>) => Promise<void>;
   beforeTool?: (name: string, input: Record<string, unknown>) => void;
+  onToolError?: (toolName: string, output: string) => void;
   taskTool?: ToolDefinition;
+  taskTools?: ToolDefinition[];
 }
 
 export function runEngineerSession(index: EngineerIndex, root: string, prompt: string, tools: ToolDefinition[],
   role: 'executor' | 'verifier', effort: EffortLevel, options: EngineerSessionOptions, task = index.handIn.task) {
   const registry = new ToolRegistry();
-  for (const tool of options.taskTool ? [...tools, options.taskTool] : tools) registry.register(options.gate ? { ...tool, execute: async (input, context) => {
+  const extraTools = [...(options.taskTool ? [options.taskTool] : []), ...(options.taskTools ?? [])];
+  for (const tool of [...tools, ...extraTools]) registry.register(options.gate ? { ...tool, execute: async (input, context) => {
     options.gate!();
     options.beforeTool?.(tool.name, input);
     const cap = options.evidenceTokens ?? 3000;
     const budget = typeof input.budget === 'number' ? Math.min(cap, input.budget) : cap;
     const result = await tool.execute(Object.hasOwn(tool.inputSchema.properties ?? {}, 'budget') ? { ...input, budget } : input, context);
     options.gate!();
-    if (!result.isError) await options.afterTool?.(tool.name, input);
+    if (result.isError) {
+      options.onToolError?.(tool.name, result.output);
+    } else {
+      if (tool.name === 'engineer_inspect' && /"capability"\s*:\s*"(?:rejected|invalid-response)"/.test(result.output)) {
+        options.onToolError?.(tool.name, result.output);
+      }
+      await options.afterTool?.(tool.name, input);
+    }
     if (countEngineerTokens(result.output) <= cap) return result;
     return { ...result, output: '{"error":"Tool response exceeds the evidence limit."}', isError: true };
   } } : tool);
   return runRoleSession({
     config: options.config, binding: options.binding, llmRunner: options.llmRunner,
     attemptBudget: options.attemptBudget, maxSteps: options.maxSteps, pleInference: options.pleInference,
+    maxRetries: options.maxRetries, retryBaseDelayMs: options.retryBaseDelayMs, maxRetryWaitMs: options.maxRetryWaitMs,
+    onModelError: options.onModelError,
     role, effort, registry, workspaceCwd: root, fileState: new FileStateCache(),
     systemPrompt: prompt + '\n\n' + index.promptPrefix, userPrompt: task,
     signal: options.signal ?? new AbortController().signal,

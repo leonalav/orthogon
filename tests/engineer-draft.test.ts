@@ -360,3 +360,34 @@ test('a failed complete candidate write cannot certify the skeleton that was alr
   assert.equal((await act({ action: 'finish', candidate })).status, 'rejected');
   assert.equal(fs.readFileSync(path.join(container, 'extras/Readme.txt'), 'utf8'), 'Schedule reference\n');
 });
+
+test('engineer_draft accepts UTF-8 text deliverables and rejects missing or ambiguous payloads', async t => {
+  const directory = workspace(t);
+  const input = path.join(directory, 'input');
+  const container = path.join(directory, 'container');
+  const runDir = path.join(directory, 'run');
+  write(input, 'requirements.txt', 'Output a Python script.\n');
+  fs.mkdirSync(container);
+  const index = await setupEngineer({ root: input, runDir, task: 'Required output: /output/solution.py' });
+  const tool = createEngineerTools(index).find(item => item.name === 'engineer_draft')!;
+  const py = 'import sys\nprint("hello", sys.argv[1:] or ["default"])\n';
+  const written = await tool.execute({
+    root: container, action: 'write', path: '/output/solution.py', text: py, completion: 'complete',
+  }, {} as ToolExecutionContext);
+  assert.equal(written.isError, undefined, written.output);
+  assert.equal(JSON.parse(written.output).sha256, digest(py));
+  assert.equal(fs.readFileSync(path.join(container, 'output/solution.py'), 'utf8'), py);
+
+  const both = await tool.execute({
+    root: container, action: 'write', path: '/output/solution.py', text: py,
+    data: Buffer.from(py).toString('base64'), completion: 'complete',
+  }, {} as ToolExecutionContext);
+  assert.equal(both.isError, true);
+  assert.match(both.output, /either text or base64 data/i);
+
+  const neither = await tool.execute({
+    root: container, action: 'write', path: '/output/solution.py', completion: 'complete',
+  }, {} as ToolExecutionContext);
+  assert.equal(neither.isError, true);
+  assert.match(neither.output, /text or base64/i);
+});

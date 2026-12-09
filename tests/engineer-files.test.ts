@@ -100,6 +100,15 @@ test('setup captures a named deliverable in prose and writes directed into an ex
   assert.equal(captureHandIn('Open a file named `source.txt` and read it.').path.status, 'missing');
 });
 
+test('expected-output prose captures the deliverable rather than the file it generates', () => {
+  const line = 'One self-contained Python script at `output/solve.py` that writes a model to `output/model.ifc`.';
+  const task = ['# Task', '## Expected output', line, '', '## Diagnostics', 'You may write `output/notes.json`.'].join('\n');
+  const parsed = captureHandIn(task);
+  assert.equal(parsed.path.value, 'output/solve.py');
+  assert.deepEqual(parsed.path.evidence, [{ value: 'output/solve.py', quote: line, line: 3 }]);
+  assert.equal(captureHandIn('# Input\n' + line).path.status, 'missing');
+});
+
 test('cl100k_base counts the exact serialized response as ordinary text', () => {
   assert.equal(DEFAULT_READ_TOKENS, 3000);
   assert.equal(countEngineerTokens('hello world'), 2);

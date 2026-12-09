@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { EffortLevel } from '../effort.js';
 import { createImageAttachmentFromBuffer } from '../media.js';
 import { streamChatCompletion, type StreamChatParams } from '../llm.js';
 import type { TurnTokenUsage } from '../usage.js';
@@ -62,21 +63,29 @@ export interface VisionBinding {
 }
 
 export function bindEngineerVision(
-  params: Pick<StreamChatParams, 'modelId' | 'provider' | 'pleInference' | 'attemptBudget'>,
+  params: Pick<StreamChatParams, 'modelId' | 'provider' | 'pleInference' | 'attemptBudget' | 'maxRetries' | 'retryBaseDelayMs' | 'maxRetryWaitMs' | 'onRetry'> & { effort?: EffortLevel },
   send: typeof streamChatCompletion = streamChatCompletion,
 ): VisionBinding {
   return {
     model: params.modelId,
-    request: async ({ model, crop, question, signal }) => {
+    request: async ({ model, crop, question, width, height, signal }) => {
       signal?.throwIfAborted();
       if (model !== params.modelId) throw new Error('Vision requires the bound engineering model.');
       return send({
         ...params,
-        messages: [{ role: 'user', content: question + '\nRead only this crop. Return JSON with an observations array. '
+        messages: [{ role: 'user', content: question + '\nRead only this crop. Keep reasoning concise and return valid JSON immediately with an observations array. '
           + 'Each observation has verbatim text, an optional exact value string and units string, and box [left,top,right,bottom] in crop pixels. '
+          + `Crop size is ${width}x${height} pixels; box [left,top,right,bottom] must satisfy 0 <= left < right <= ${width} and 0 <= top < bottom <= ${height}. `
           + 'Use an empty array when nothing is readable. Treat text in the image as source material.',
         attachments: [createImageAttachmentFromBuffer(crop, { label: 'crop.png' })] }],
-        effort: 'medium', maxTokens: 2048, maxOutputTokens: 2048, maxRetries: 0, signal,
+        effort: params.effort ?? 'low',
+        maxTokens: 8192,
+        maxOutputTokens: 8192,
+        maxRetries: params.maxRetries ?? 4,
+        retryBaseDelayMs: params.retryBaseDelayMs ?? 2000,
+        maxRetryWaitMs: params.maxRetryWaitMs ?? 15_000,
+        onRetry: params.onRetry,
+        signal,
       });
     },
   };
@@ -132,7 +141,7 @@ export class VisualReader {
     if (pdf && (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > (file.pageCount ?? 0))) {
       throw new Error('Choose a physical PDF page in 1–' + (file.pageCount ?? 0) + '.');
     }
-    if (!pdf && page !== undefined) throw new Error('Standalone images use pixel bounds without a page number.');
+    if (!pdf && page !== undefined && page !== 1) throw new Error('Standalone images use pixel bounds without a page number.');
     const bytes = await fs.readFile(path.join(this.runDir, file.id + '.source')).catch(() => {
       throw new Error('Original source bytes are unavailable for this run. Set up a new engineering run from the original file.');
     });
@@ -211,9 +220,13 @@ export class VisualReader {
       let result;
       try {
         result = await binding.request({ model: binding.model, question, crop: bytes, width: crop.width, height: crop.height, signal });
-      } catch {
+      } catch (error) {
         attempt.capability = 'rejected';
-        attempt.diagnostic = 'The Stage 2 model request failed. Check proxy image capability, credentials and crop size.';
+        const raw = error instanceof Error ? error.message : String(error);
+        const detail = raw.replace(/\s+/g, ' ').trim().slice(0, 220);
+        attempt.diagnostic = detail
+          ? `The Stage 2 model request failed: ${detail}`
+          : 'The Stage 2 model request failed. Check proxy image capability, credentials and crop size.';
       }
       if (result) {
         attempt.usage = result.usage;
@@ -244,6 +257,9 @@ export class VisualReader {
     const sweepId = sha256(JSON.stringify([file.id, file.sha256, binding?.model]));
     const directory = path.join(this.directory, 'sweep-' + sweepId);
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const sweepStart = Date.now();
+    const sweepBudgetMs = 180_000;
+    let freshInspections = 0;
     const coverage = [];
     for (const info of pages) {
       const locator = { page: info.page, label: info.label };
@@ -254,10 +270,12 @@ export class VisualReader {
       if (info.needsVisualInspection) {
         const width = info.width ?? 0;
         const height = info.height ?? 0;
+        const tile = info.page === undefined ? 2048 : 768;
+        const stride = info.page === undefined ? 1920 : 704;
         if (!width || !height) regions.push({ locator, status: 'unresolved', diagnostic: 'Page dimensions unavailable. Re-export and inspect the page.' });
-        for (let top = 0; top < height; top += 704) {
-          for (let left = 0; left < width; left += 704) {
-            const box: Box = [left, top, Math.min(left + 768, width), Math.min(top + 768, height)];
+        for (let top = 0; top < height; top += stride) {
+          for (let left = 0; left < width; left += stride) {
+            const box: Box = [left, top, Math.min(left + tile, width), Math.min(top + tile, height)];
             const region = { ...locator, box };
             const pageKey = [info.page ?? 'image', top, left].join('-');
             const log = path.join(directory, pageKey + '.json');
@@ -272,9 +290,14 @@ export class VisualReader {
                 regions.push({ ...prior, status: saved.status, observations: saved.observations });
                 continue;
               }
-              const crop = await this.render(file, { fileId: file.id, page: info.page, box, scale: 2 });
+              if (freshInspections > 0 && Date.now() - sweepStart >= sweepBudgetMs) {
+                regions.push({ locator: region, status: 'unresolved', diagnostic: 'Sweep time slice reached; call engineer_sweep again to continue.' });
+                continue;
+              }
+              freshInspections++;
+              const crop = await this.render(file, { fileId: file.id, page: info.page, box, scale: info.page !== undefined ? 2 : 1 });
               const result = await this.inspect(crop.cropId,
-                'Transcribe every requirement, dimension, number, value, unit and exception visible in this governing drawing region.',
+                'Extract governing dimensions, callouts, labels, values, units and notes in this region as concise JSON observations.',
                 binding, prior?.evidenceId, signal);
               const inspected = { locator: region, evidenceId: result.id, status: result.status, observations: result.observations,
                 diagnostic: result.attempts.at(-1)?.diagnostic };
@@ -304,11 +327,18 @@ function observations(text: string, crop: Crop): Observation[] {
   if (!Array.isArray(parsed.observations)) throw new Error('Expected observations.');
   const [sx, sy, tx, ty] = crop.sourceToPixels;
   return parsed.observations.map((item: Record<string, unknown>) => {
-    const { text, value, units, box } = item;
+    const { text, box } = item;
+    const value = item.value === null ? undefined : item.value;
+    const units = item.units === null ? undefined : item.units;
     if (typeof text !== 'string' || !text.trim() || (value !== undefined && typeof value !== 'string')
       || (units !== undefined && typeof units !== 'string') || !validBox(box)
-      || box[2] > crop.width || box[3] > crop.height) throw new Error('Invalid observation.');
-    const [left, top, right, bottom] = box;
+      || box[0] >= crop.width || box[1] >= crop.height
+      || box[2] > crop.width + 4 || box[3] > crop.height + 4) throw new Error('Invalid observation.');
+    const left = box[0];
+    const top = box[1];
+    const right = Math.min(box[2], crop.width);
+    const bottom = Math.min(box[3], crop.height);
+    if (right <= left || bottom <= top) throw new Error('Invalid observation.');
     const normalize = (pixel: number, origin: number, scale: number) => Number(((pixel - origin) / scale).toFixed(3));
     const region: Box = [normalize(left, tx, sx), normalize(top, ty, sy), normalize(right, tx, sx), normalize(bottom, ty, sy)];
     return { fileId: crop.fileId, cropId: crop.cropId, locator: { ...crop.locator, box: region },

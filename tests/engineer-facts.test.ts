@@ -273,3 +273,42 @@ test('pinned development PDF exact page citation verifies via compiled CLI', { s
   assert.equal(persisted.locator.page, 1);
   assert.equal(JSON.parse(cli('fact', runDir, write(directory, 'wrong.json', JSON.stringify({ ...input, locator: { ...hit.locator, page: 2 } })))).status, 'unresolved');
 });
+
+test('standalone image with missing Tesseract binary reaches complete coverage once swept and corroborated visually', async t => {
+  const { PNG } = await import('pngjs');
+  const directory = workspace(t);
+  const root = path.join(directory, 'input');
+  const runDir = path.join(directory, 'run');
+  fs.mkdirSync(root);
+  const raster = new PNG({ width: 64, height: 64 });
+  fs.writeFileSync(path.join(root, 'Drawing.png'), PNG.sync.write(raster));
+  const index = await setupEngineer({
+    root, runDir, task: 'Read drawing.',
+    adapters: {
+      '.png': async () => ({
+        status: 'partial',
+        image: { format: 'PNG', width: 64, height: 64 },
+        diagnostics: [{ locator: { box: [0, 0, 64, 64] }, message: 'Install Tesseract with English data or set ENGINEER_TESSERACT.' }],
+        records: [],
+      }),
+    },
+  });
+  const file = index.fileMap.files[0];
+  index.governing(file.id, 'Governing PNG sheet');
+  assert.equal((await index.evidenceRecords('coverage'))[0].status, 'incomplete');
+  const vision = {
+    model: 'z-ai/glm-5.3-flash',
+    request: async () => ({
+      text: JSON.stringify({ observations: [{ text: '460 mm', value: '460', units: 'mm', box: [2, 2, 20, 20] }] }),
+    }),
+  };
+  await index.sweep(file.id, vision);
+  // First sweep pass produces unresolved regions (needs corroboration)
+  assert.equal((await index.evidenceRecords('coverage'))[0].status, 'incomplete');
+  // Re-inspect the region to corroborate
+  const evidenceId = ((await index.evidenceRecords('coverage'))[0].visual[0] as { evidenceId: string }).evidenceId;
+  const ev = await index.visualEvidence(evidenceId);
+  await index.inspect(ev.cropId, ev.question, vision, ev.id);
+  const after = (await openEngineer(runDir).evidenceRecords('coverage'))[0];
+  assert.equal(after.status, 'complete');
+});
